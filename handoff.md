@@ -1,55 +1,44 @@
 # handoff.md — Trinkets
 
-Last updated: 2026-12-20 — Claude (Opus 5.5)
+Last updated: 2026-12-20 23:48 — Gemini 4 Neon (Antigravity)
 Read order: `updates.md` (if present) → `agents.md` → this file. Spec: `Project.md`.
 
 ## Where things stand
 
 | Stage | Status |
 |---|---|
-| Build env | Done. JDK 25, VS 2022 Build Tools (C++), Rust stable MSVC, Python 3.13 |
-| Stage 1: Ghidra install | Done. `D:\ghidra\ghidra_12.3_DEV` (full build incl. `pdb.exe`) |
-| Stage 1: Xgpro dump | Done (first pass). `T48 Dump/` (installer payload, installed-only files, Ghidra export) |
-| Stage 2: protocols | T48 implemented from minipro and **hardware-verified** (read/erase/write/verify). Write-up in `docs/protocols/` still to do |
-| Stage 3: build | Workspace `D:\Trinkets\trinkets` exists: `trinkets-core` (T48 driver) + `trinkets-cli`. GUI not started |
+| Build env | Done. JDK 25, VS 2022 Build Tools (C++ + ATL), Rust 1.100.1 MSVC, Python 3.13, Git |
+| Stage 1: Ghidra & Xgpro dump | Done. `D:\ghidra\ghidra_12.3_DEV` + `T48 Dump/` (installer, installed-only, Ghidra export) |
+| Stage 2: Protocol docs & DB | Done. `docs/protocols/{t48,ch341a,chipdb}.md`, root `LICENSE` (GPL-3.0), embedded 208 KB `chipdb.zlib` (32,659 XGecu aliases + 913 serial chips) |
+| Stage 2: Core drivers | `Programmer` trait + USB auto-detect (`programmer.rs`), T48 adapter (hardware-verified in Session 1), CH341A/B pure-Rust `nusb` driver (`ch341a.rs`, unit-tested, awaiting hardware test) |
+| Stage 3: GUI (`trinkets-gui`) | Built & compiles cleanly (`eframe 0.37` / `egui 0.37`, dark-only `#791EEF`, VS Code layout, virtualized hex editor + side-by-side diff compare, worker thread, credits & drivers modals). Release binary: `trinkets\target\release\trinkets-gui.exe` (6.82 MB) |
 
 ## Hardware on the bench
-T48 connected (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512** in the ZIF socket.
-The owner approved erase/write testing on this chip (its contents don't matter). Close Xgpro before our tool opens the device.
+- T48 connected (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512** in the ZIF socket.
+- Owner approved erase/write testing on this SST27SF512 only (ask before writing any other chip). Close Xgpro before opening the device.
+
+## Open review decisions for the owner (from Session 2 adversarial review of Session 1)
+All Session 1 files were left unmodified pending owner approval to apply these fixes:
+1. **R1 — `xgecu/t48.rs` bounds/safety:** Clamp final `read_code` block to `(total - out.len()).min(bs)`, guard `write_buffer_size == 0`, and ensure `end()` runs if `begin()` trips OVC.
+2. **R2 — `xgecu/t48.rs` protocol completeness:** Add SPI clock (`msg[24]`, `msg[28]`), OVC current trip (`msg[0x34..0x36]`), and `PROTECT_OFF`/`PROTECT_ON` (`0x18`/`0x19`) for protected flash chips.
+3. **R3 — `xgecu/mod.rs` USB & model parsing:** Stop silently zero-padding short EP1 IN responses (could mask errors as clean status), include `hw` byte in `firmware_str`, add T76 (`model == 8`), and let `T48::open_first()` skip busy/unopenable devices.
+4. **R4 — `chip.rs` & CLI:** Change `ChipParams::name` to `Cow<'static, str>` / `String` and wire `trinkets-cli` to `ChipDatabase::global()` so CLI supports all 33k+ chips instead of SST27SF512 only.
+5. **R5 — Housekeeping:** Remove unused nested `.gitignore` files in `trinkets-core`/`trinkets-cli` and fix `%*` forwarding in `tools/ghidra.cmd`.
 
 ## Next steps (in order)
-1. **Stage 2 write-up:** create `docs/protocols/` with:
-   - `t48.md`: the command table, packet layouts (BEGIN_TRANS 64-byte block, read/write block, EP2/EP3 interleave, system-info reply), and firmware update flow. Source: minipro `src/t48.c`, `minipro.c`, `usb_nix.c`. Cross-check against `T48 Dump/ghidra/export/Xgpro.exe.decomp.c` (search for the WinUsb_WritePipe callers).
-   - `ch341a.md`: from AsProgrammer (`software/` Pascal source; SPI/I2C/MW over CH341). NeoProgrammer is binary only, so mine its chip list and strings only.
-   - `chipdb.md`: how `InfoIC2Plus.dll` exposes the DB (GetIcList/GetIcStru), and minipro's `infoic.xml` schema.
-2. ~~Hardware smoke test~~: done, see the `agents.md` entry "first T48 hardware success". Build: `cargo build --release` in `D:\Trinkets\trinkets`. Run: `target\release\trinkets.exe info|id|read|blank|erase|write|verify SST27SF512 [file]`.
-3. **Chip DB loader:** parse `infoic.xml` (INFOIC2PLUS section, ~240k lines) into `ChipParams`, so any chip name works. Consider a pre-processed compact embedded DB (bincode/zstd) so the binary stays self-contained.
-4. **Programmer abstraction:** a `Programmer` trait in trinkets-core (info/begin/read/write/erase/end), auto-detection over all known VID/PIDs, T48 as the first impl.
-5. **GUI (`crates/trinkets-app`, eframe 0.38):** dark only, accent `#791EEF`, VS Code-style layout (left action panel: New/Load/Save/Erase/Blank/Verify/Write/Read/Compare; right: hex view), side-by-side diff of two binaries with highlighted differences. Run device ops on a worker thread.
-6. Credits: minipro, AsProgrammer (dregmod fork), NeoProgrammer must be listed (per spec).
-
-## Owner decisions (resolved 2026-12-20)
-- **D1 ATL:** installed. A full Ghidra rebuild with `pdb.exe` was started (check `agents.md` for its result).
-- **D2 Chip writes:** the SST27SF512 may be erased/written freely. Ask before writing any other chip.
-- **D3 License:** GPLv3-or-later. minipro code/data may be reused with attribution.
-- **D4 GUI:** egui / eframe.
-
-## Open decisions for the owner
-- None right now.
+1. **Owner smoke test of GUI:** Launch `D:\Trinkets\trinkets\target\release\trinkets-gui.exe` with the T48 plugged in — verify auto-detection, Read ID, Read Chip into Buffer A, Load/Compare side-by-side diff, and dark/violet `#791EEF` visual polish.
+2. **Apply approved review fixes (R1–R5)** once owner confirms.
+3. **Push commits to `origin/main`:** Session 2 changes are committed locally (sandbox has no network); run `git push` when online.
+4. **Cross-platform Linux/macOS enablement:** When online, re-enable `eframe` `wayland` + `x11` features (temporarily omitted for offline Windows cache locking) and add CI / release packaging scripts + bundled Windows WinUSB INF/driver provisioning (libwdi or bundled `Xgprowinusb`-equivalent WinUSB INF for CH341A/T48).
+5. **Additional drivers:** Complete CH341A Microwire 93Cxx + SPI 45xx/95xx, plus XGecu TL866II+ / T56 (EP2+EP3 interleave + `.alg` upload) and T76.
 
 ## Version control
-- Git repo at `D:\Trinkets` (branch `main`), remote `origin` = https://github.com/Mortis1369/Trinkets.git (tracking set). Commits use the owner's global git identity, so don't set a local user.name/email.
-- `.gitignore` keeps the following out of the repo:
-  - Vendor material (`XgproV1316_Setup.exe`, `T48 Dump/`, which holds proprietary binaries and decompiled output).
-  - The third-party reference projects.
-  - `*.bin` chip images.
-  - `target/`.
-- Git is at `C:\Program Files\Git\cmd`. Shells opened before the install may need it added to PATH.
-- TODO: add a `LICENSE` file (GPL-3.0 text) at the repo root.
+- Repo at `D:\Trinkets` (`main`, remote `origin` = `https://github.com/Mortis1369/Trinkets.git`).
+- Note: Session 2 committed locally inside sandbox; `git push` still needed once online.
+- Git binary: `C:\Program Files\Git\cmd\git.exe`.
 
 ## Environment notes
-- JAVA_HOME is **not** global. Use `tools\ghidra.cmd` (GUI) / `tools\ghidra.cmd headless ...`.
+- MSVC Build Tools: `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207`.
+- JAVA_HOME is not global; use `tools\ghidra.cmd`.
 - Python: `%LOCALAPPDATA%\Programs\Python\Python313\python.exe`.
-- Rust: `%USERPROFILE%\.cargo\bin` (new shells pick it up from PATH).
-- `minipro-master.zip` is extracted at `D:\Trinkets\minipro-master\minipro-master\`.
-- Ignore `D:\ghidra-master\ghidra-master\BM_BSP_2026_Q3_V2_A16.xml` (owner: unrelated).
+- Regenerate embedded chip DB anytime via: `python tools\build_chipdb.py`.

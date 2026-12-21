@@ -1,0 +1,15 @@
+[package]
+name = "trinkets-app"
+description = "Cross-platform dark-mode universal programmer workbench for Trinkets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "trinkets-gui"
+path = "src/main.rs"
+
+[dependencies]
+trinkets-core = { path = "../trinkets-core" }
+egui.workspace = true
+eframe.workspace = true

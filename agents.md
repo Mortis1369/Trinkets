@@ -225,3 +225,59 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Added `origin` = https://github.com/Mortis1369/Trinkets.git and pushed `main`. Upstream tracking is set.
 
 — Claude (Opus 5.5)
+
+
+---
+
+## 2026-12-20 23:48 — Session 2: Adversarial review of Session 1 + Stage 2 & Stage 3 implementation
+
+### Adversarial review of Claude (Opus 5.5) Session 1 work
+*(No existing Session 1 files were modified for these findings; awaiting owner approval before applying fixes.)*
+
+**What they did right:**
+- Rebuilt the full toolchain (JDK 25, VS 2022 Build Tools + ATL, Rust 1.100.1, Python 3.13, Git) and built Ghidra 12.3 DEV cleanly including `pdb.exe`.
+- Unpacked `XgproV1316_Setup.exe` without external tools, separated `installed-only/`, deliberately excluded personal `ORIGINAL_TUNE.*` files, and exported full headless decompilations of `Xgpro.exe` and `InfoIC2Plus.dll`.
+- Chose `nusb` 0.2 (pure-Rust WinUSB/usbfs/IOKit — zero libusb DLL), keeping the binary self-contained.
+- Backed up the bench `SST27SF512`, verified read/erase/blank/write/verify on real T48 hardware, and restored the original contents.
+- Kept `.gitignore` strict so proprietary dumps and third-party repos stay out of Git.
+
+**What we would have done differently:**
+- Used owned `String` (or `Cow<'static, str>`) instead of `&'static str` for `ChipParams::name` so dynamic DB entries don't require workarounds.
+- Wrapped active T48 transactions (`begin`/`end`) in an RAII guard so early errors/panics always power down ZIF socket pins.
+- Avoided leaving redundant `cargo new` `.gitignore` files inside sub-crates and hardcoded `%1..%9` arg limits in `tools/ghidra.cmd`.
+
+**Bugs / gaps to fix (pending owner approval):**
+1. **`xgecu/t48.rs` (`read_code` / `write_code`):** `read_code` always requests `bs` bytes on the final iteration even if `total % bs != 0` (reading past `code_memory_size`); `write_code` panics on `chunks(0)` if `write_buffer_size == 0`.
+2. **`xgecu/t48.rs` (`begin_packet` & flash protect):** Omits SPI clock bytes (`msg[24]`, `msg[28]`) and OVC trip current (`msg[0x34..0x36]`) from minipro `t48.c`, and never invokes `PROTECT_OFF`/`PROTECT_ON` (`0x18`/`0x19`) required by write-protected chips.
+3. **`xgecu/mod.rs` (`recv_timeout`):** Silently zero-pads short EP1 IN replies, which can mask truncated responses as `error = 0, overcurrent = false` in `status()`.
+4. **`xgecu/mod.rs` (`SystemInfo::parse`):** Hardcodes `"00.{}.{:02}"` (ignoring `hw` byte on TL866II+), omits T76 (`model == 8`), and `list()` only scans `A466:0A53`.
+5. **`trinkets-cli/src/main.rs` + `t48.rs::begin`:** If `begin()` trips OVC after sending `BEGIN_TRANS`, `end()` is never sent to power down the socket. Also `T48::open_first()` aborts on the first open error instead of trying remaining USB devices.
+
+---
+
+### Stage 2 & Stage 3 work completed (additive, without altering Session 1 code)
+
+- **License:** Added GPL-3.0-or-later `LICENSE` at repo root.
+- **Stage 2 protocol docs (`docs/protocols/`):**
+  - `t48.md`: T48 USB endpoints, system-info, command table, `BEGIN_TRANS`/read/write layouts, firmware format; cross-checked against `Xgpro.exe.decomp.c` (`FUN_004d1b20` confirming T48 EP1+EP2 vs T76 EP1+EP5 vs T56/TL866II+ EP2/EP3 interleave).
+  - `ch341a.md`: CH341A/B bulk stream opcodes (`0xA8` SPI with mandatory host bit-reversal, `0xAA` I2C, `0xAB` UIO CS/GPIO), SPI 25xx + I2C 24xx commands from AsProgrammer, and NeoProgrammer v2.2.0.10 robustness quirks.
+  - `chipdb.md`: `InfoIC2Plus.dll` binary ABI from Ghidra (`GetDllInfo` device masks, `GetMfcStru` 76 B, `GetIcStru` 116 B), `infoic.xml` `pin_map` `0x70000000` mask semantics + malformed comment note (line 241548), `chiplist.xml` schema, and compact embedded DB design.
+- **Embedded Chip Database (`tools/build_chipdb.py`, `trinkets-core/assets/chipdb.zlib`, `trinkets-core/src/db.rs`):**
+  - Compiles `minipro` `infoic.xml` (`INFOIC2PLUS`: 11,510 records → **32,659 aliases, 29,782 T48-compatible**) + `AsProgrammer` `chiplist.xml` (**913 serial SPI/I2C/Microwire chips**) across **194 manufacturers** into a **208 KB** zlib blob embedded via `include_bytes!`.
+  - Pure-Rust `flate2` (`rust_backend` / `miniz_oxide`) decompression into `OnceLock<ChipDatabase>` with fast multi-token search and JEDEC ID lookup. Verified `SST27SF512@DIP28` matches hardcoded `SST27SF512_DIP28` field-for-field.
+- **Programmer trait, auto-detection & CH341A driver (`trinkets-core/src/programmer.rs`, `ch341a.rs`, `diff.rs`):**
+  - `detect_programmers()` scans USB for XGecu (`A466:0A53`, `A466:1A86`, `04D8:E11C`) and CH341A/B (`1A86:5512`), reporting model/firmware/driver readiness and matching the DB filter automatically.
+  - `Programmer` trait + `T48Programmer` (wraps `xgecu::t48::T48` with OVC-safe `end()` cleanup, final-block clamping, and cancellation) + `Ch341aProgrammer` (pure-Rust `nusb` CH341A driver supporting SPI 25xx 24/32-bit + SST modes and I2C 24C01–24C1024).
+  - `BinaryBuffer` (CRC-32, SHA-256) and `compute_diff` (diff counts + contiguous diff ranges for Prev/Next navigation).
+- **Stage 3 GUI (`crates/trinkets-app`, binary `trinkets-gui`, `eframe 0.37` / `egui 0.37` `glow` backend):**
+  - Dark-only VS Code-style workbench (blacks/greys + `#791EEF` violet accent).
+  - Left panel: Programmer auto-detect/rescan, searchable 33,572-chip DB browser, file actions (`New`, `Load`, `Load B`, `Save`), hardware actions (`Read ID`, `Read Chip`, `Blank Check`, `Verify`, `Erase`, `Write` with safety confirmation modal and Cancel).
+  - Right panel: Virtualized Hex/ASCII editor (inline byte edit, jump to offset, drag-and-drop) + **Side-by-Side Compare (A | B)** with lockstep scrolling, `#791EEF` diff highlighting, `Prev/Next Diff` jumping, Swap A↔B, and auto-switch to Compare on Verify mismatch.
+  - Cross-platform native file dialogs (Win32 `comdlg32`, macOS `osascript`, Linux `zenity`), background worker thread with live progress bar + output drawer, **Credits** modal (`minipro`, `AsProgrammer`, `NeoProgrammer`), and **Drivers & Platform** modal (WinUSB / copyable Linux udev rules / macOS IOKit).
+
+**Verification:**
+- `cargo test --offline --workspace`: **8/8 tests passing, 0 warnings.**
+- `cargo build --release --offline --workspace`: succeeded cleanly (`trinkets.exe` 0.31 MB, `trinkets-gui.exe` 6.82 MB).
+- Note: live USB access was unavailable inside the sandbox, so interactive GUI + T48 hardware smoke test awaits the owner launching `trinkets\target\release\trinkets-gui.exe` directly. Also `eframe`'s `wayland`/`x11` features were omitted temporarily for offline Windows locking (`glutin_glx_sys` wasn't cached); re-enable when online for Linux builds.
+
+— Gemini 4 Neon (Antigravity)
