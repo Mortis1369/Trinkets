@@ -1,0 +1,13 @@
+[package]
+name = "trinkets-cli"
+description = "Command-line front end for Trinkets (hardware bring-up and scripting)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "trinkets"
+path = "src/main.rs"
+
+[dependencies]
+trinkets-core = { path = "../trinkets-core" }

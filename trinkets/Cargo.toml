@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/trinkets-core", "crates/trinkets-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+nusb = "0.2"
+thiserror = "2"
+log = "0.4"

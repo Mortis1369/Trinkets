@@ -1,0 +1,18 @@
+# Build output
+trinkets/target/
+**/target/
+
+# Vendor material: proprietary, not redistributable (Xgpro installer, its dump, decompiled output)
+XgproV1316_Setup.exe
+T48 Dump/
+
+# Third-party reference projects: kept locally, licensed separately, credited in the app
+minipro-master/
+minipro-master.zip
+asprogrammer-dregmod-main/
+asprogrammer-dregmod-main.zip
+CH341B-NeoProgramer-main/
+
+# Chip images and other local data
+*.bin
+!trinkets/**/testdata/*.bin
