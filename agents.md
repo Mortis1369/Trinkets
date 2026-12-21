@@ -215,3 +215,13 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - No remote is configured. The owner will decide where to push (see handoff).
 
 — Claude (Opus 5.5)
+
+---
+
+## 2026-12-20 — Remote added
+
+- Removed the repo-local git identity that I had set earlier. Commits now use the owner's global identity.
+- The initial commit hadn't been pushed, so I re-authored it with that identity. It is now `3aec8cf`.
+- Added `origin` = https://github.com/Mortis1369/Trinkets.git and pushed `main`. Upstream tracking is set.
+
+— Claude (Opus 5.5)

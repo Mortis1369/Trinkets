@@ -35,10 +35,10 @@ The owner approved erase/write testing on this chip (its contents don't matter).
 - **D4 GUI:** egui / eframe.
 
 ## Open decisions for the owner
-- **Git remote:** where to push the repo (e.g. a GitHub URL), and whether it is public or private. Until then the repo is local only.
+- None right now.
 
 ## Version control
-- Local git repo at `D:\Trinkets` (branch `main`). No remote yet, so nothing has been pushed anywhere.
+- Git repo at `D:\Trinkets` (branch `main`), remote `origin` = https://github.com/Mortis1369/Trinkets.git (tracking set). Commits use the owner's global git identity, so don't set a local user.name/email.
 - `.gitignore` keeps the following out of the repo:
   - Vendor material (`XgproV1316_Setup.exe`, `T48 Dump/`, which holds proprietary binaries and decompiled output).
   - The third-party reference projects.
