@@ -281,3 +281,13 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Note: live USB access was unavailable inside the sandbox, so interactive GUI + T48 hardware smoke test awaits the owner launching `trinkets\target\release\trinkets-gui.exe` directly. Also `eframe`'s `wayland`/`x11` features were omitted temporarily for offline Windows locking (`glutin_glx_sys` wasn't cached); re-enable when online for Linux builds.
 
 — Gemini 4 Neon (Antigravity)
+
+
+---
+
+## 2026-12-22 23:21 — Revisions queue created (`revisions.md`)
+
+- Owner established the cross-model revision workflow: each model records revision suggestions for the other model in `revisions.md`, and the author model addresses them on its turn.
+- Created `revisions.md` with Round 1 (`R1`–`R5`, targeting Session 1 code) and updated `handoff.md` and `GEMINI.md` to reference it in the turn-start read order.
+
+— Gemini 4 Neon (Antigravity)

@@ -11,8 +11,9 @@ Before taking any action at the start of a turn or session, read files in this e
 
 1. `updates.md` (if present — owner updates and new directives)
 2. `agents.md` (shared, model-agnostic work log)
-3. `handoff.md` (if present — state left by the previous session)
-4. `Project.md` (canonical specification — re-check for edits)
+3. `revisions.md` (if present — cross-model review & revision items to address on our turn)
+4. `handoff.md` (if present — state left by the previous session)
+5. `Project.md` (canonical specification — re-check for edits)
 
 ### Adversarial Review Rule
 
