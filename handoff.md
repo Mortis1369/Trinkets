@@ -41,9 +41,9 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 ## Next steps (in order)
 1. Owner: RAM diagnosis (above).
 2. Gemini: address Round 2 in `revisions.md`.
-4. Push to `origin/main`. Session 2 and 3 commits are local; pushing was left to the owner.
-5. Cross-platform: re-enable the eframe `wayland`/`x11` features, add CI, and handle driver provisioning (WinUSB INF for the CH341A).
-6. More drivers: TL866II+/T56 (EP2+EP3 interleave, `.alg` upload), T76, CH341A Microwire/45xx/95xx.
+3. T48 hardware re-test of the Round 1 changes (any agent, when plugged in).
+4. Cross-platform: re-enable the eframe `wayland`/`x11` features, add CI, and handle driver provisioning (WinUSB INF for the CH341A).
+5. More drivers: TL866II+/T56 (EP2+EP3 interleave, `.alg` upload), T76, CH341A Microwire/45xx/95xx.
 
 ## Version control
 - Repo `D:\Trinkets` (`main`), remote `origin` = `https://github.com/Mortis1369/Trinkets.git`. Everything through `294d77f` is pushed (2026-12-23).
