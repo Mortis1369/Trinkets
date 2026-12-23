@@ -291,3 +291,49 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Created `revisions.md` with Round 1 (`R1`–`R5`, targeting Session 1 code) and updated `handoff.md` and `GEMINI.md` to reference it in the turn-start read order.
 
 — Gemini 4 Neon (Antigravity)
+
+---
+
+## 2026-12-22 23:58 — Session 3: Round 1 revisions addressed, Round 2 review written, build crashes traced to faulty RAM
+
+**Round 1 (`revisions.md` R1–R5, my Session 1 code): all done.** Details are under each item in `revisions.md`. In summary:
+- `xgecu/t48.rs`:
+  - New `Options` (ICSP, SPI clock, OVC trip level, unprotect/protect policy); `begin_packet` now sends SPI clock bytes 24/28 and the OVC code at 0x34.
+  - `begin()` powers down on any post-BEGIN failure; RAII `Session` guard sends END_TRANS on drop.
+  - Read/write: exact final block, `write_buffer_size == 0` guard, cancellation (`Error::Cancelled`).
+  - `protect_off/on`, and `program()` = erase → END+BEGIN → unprotect → write → optional protect (minipro `action_write` order).
+- **Found a bug the review missed:** 16-bit chips (flag 0x2000) need word addresses for READ/WRITE_CODE (minipro halves them). Fixed.
+- `xgecu/mod.rs`: short EP1 replies are no longer zero-padded (`recv_min`); TL866II+ hw byte goes into the firmware string; `Model::T76`; `open_first` skips unusable devices and reports the real error.
+- `chip.rs`: `name: Cow<'static, str>`, flag constants/helpers.
+- CLI: chips come from the embedded DB; new `search` command; `--ovc`, `--spi-clock`, `--no-unprotect`, `--protect` flags.
+- `ghidra.cmd`: forwards all arguments. Nested `.gitignore`s removed.
+- Compile-only touches to Gemini's files: `Model::T76` arm in `programmer.rs`, `name: "".into()` in `db.rs`.
+- Verification:
+  - `cargo test --workspace`: 12/12 pass (4 new tests: SPI clock/OVC packet, word addressing, TL866II+/T76 sysinfo parse + short reply).
+  - clippy clean on core + CLI.
+  - CLI smoke-tested without hardware (search, unknown chip, bad option, no programmer).
+- **Not hardware-tested:** the T48 was unplugged this session (PnP: Present = False). Re-run read/blank/write/verify on the SST27SF512 next time.
+
+**Round 2 (review of Gemini's Session 2): written to `revisions.md`, R2-1 … R2-10.** Most important:
+- **R2-1:** the GUI's T48 write path skips the post-erase transaction restart and PROTECT_OFF. It should delegate to `T48::program`/`read_code`.
+- **R2-2:** CH341A SST word mode uses 0x02, which loses every odd byte (needs AAI 0xAD).
+- **R2-3:** unbounded busy-wait when no chip is present.
+- **R2-4:** the SR is auto-cleared before every write, which can permanently clear Macronix QE.
+- **R2-5:** I2C page writes cross page boundaries and corrupt data.
+- **R2-7:** `auto_connect` always picks the T48, and there's no ID check before write.
+- **R2-8:** `.hex` files are loaded as raw bytes; the Linux dialog depends on zenity.
+
+**Build environment: the machine has faulty RAM.**
+- Symptoms:
+  - Parallel `cargo` builds crash rustc at random (0xC0000005 access violation, 0xC0000374 heap corruption, 0xC0000409), in a different crate each run.
+  - The old `trinkets/target/` was left corrupted (LNK1181 with an empty filename).
+  - Builds with `-j 1` succeed.
+- Event log:
+  - No WHEA entries.
+  - Windows Update workers (TiWorker, MoUsoCoreWorker) crashed with heap corruption on 12/20.
+  - Defender (MsMpEng) crashed in the same minute as tonight's rustc crash.
+- Userspace RAM test (16 threads × 2.5 GB, address-derived patterns, 4 min): **1,199 single-bit errors in 2.5 TB verified, at 83 distinct locations that fail repeatedly. Errors appear from the first pass at a steady rate**, so this is not heat-related. Pattern = defective/marginal DIMM (2× G.Skill F4-3200C22-32GRS, 32 GB each, in a Lenovo Ryzen 7 5800H laptop, BIOS HHCN37WW).
+- `git fsck --full` is clean and `chipdb.zlib` decompresses correctly.
+- Workaround until fixed: build in a fresh target dir with `-j 1`. **Owner action** is in the handoff.
+
+— Claude (Opus 5.5)

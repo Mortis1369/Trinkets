@@ -2,16 +2,30 @@
 //! Trinkets CLI, used for hardware bring-up and scripting.
 //!
 //!   trinkets info
+//!   trinkets search  <query...>
 //!   trinkets id      <chip>
 //!   trinkets read    <chip> <out.bin>
 //!   trinkets blank   <chip>
 //!   trinkets erase   <chip>
 //!   trinkets write   <chip> <in.bin>     (erase + write + verify)
 //!   trinkets verify  <chip> <in.bin>
+//!
+//! Options (anywhere on the line):
+//!   --ovc <0-9>         VCC over-current trip level (0 = firmware default)
+//!   --spi-clock <0-3>   T48 SPI clock code: 0=4, 1=8 (default), 2=15, 3=30 MHz
+//!   --no-unprotect      don't send PROTECT_OFF before writing
+//!   --protect           send PROTECT_ON after writing (chips that support it)
 
-use std::{io::Write, process::ExitCode};
+use std::{io::Write, process::ExitCode, sync::atomic::AtomicBool};
 
-use trinkets_core::{ChipParams, chip::builtin, xgecu::t48::T48};
+use trinkets_core::{
+    ChipDatabase, ChipEntry, ChipFilter, ChipParams,
+    db::ChipRef,
+    xgecu::t48::{EXPECTED_FIRMWARE, Options, T48},
+};
+
+/// Never set: the CLI has no cancel button (Ctrl+C ends the process).
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn progress(label: &str) -> impl FnMut(usize, usize) + '_ {
     move |done, total| {
@@ -23,93 +37,165 @@ fn progress(label: &str) -> impl FnMut(usize, usize) + '_ {
     }
 }
 
-fn chip(name: &str) -> Result<&'static ChipParams, String> {
-    builtin::find(name).ok_or_else(|| format!("unknown chip '{name}' (built-in list: SST27SF512)"))
+/// Resolve a T48-capable chip from the embedded database.
+fn chip(name: &str) -> Result<ChipParams, String> {
+    let entry = ChipDatabase::global()
+        .find_xgecu(name)
+        .ok_or_else(|| format!("unknown chip '{name}' (try: trinkets search {name})"))?;
+    let ChipEntry::Xgecu { name, record, .. } = entry else {
+        unreachable!()
+    };
+    if !record.supports_t48() {
+        return Err(format!("{name} is not supported by the T48"));
+    }
+    let mut params = record.to_chip_params();
+    params.name = name.into();
+    Ok(params)
+}
+
+fn search(query: &str) {
+    let db = ChipDatabase::global();
+    let hits = db.search(query, ChipFilter::T48, 50);
+    for r in &hits {
+        if let ChipRef::XgecuAlias(_) = r {
+            let e = db.resolve(*r);
+            println!("{:<32} {:<20} {} bytes", e.name(), e.manufacturer(), e.capacity_bytes());
+        }
+    }
+    eprintln!(
+        "{} match(es){}",
+        hits.len(),
+        if hits.len() == 50 { " (first 50)" } else { "" }
+    );
 }
 
 fn compare(a: &[u8], b: &[u8]) -> Option<(usize, u8, u8)> {
-    a.iter().zip(b).enumerate().find(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, *x, *y))
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .find(|(_, (x, y))| x != y)
+        .map(|(i, (x, y))| (i, *x, *y))
+}
+
+/// Split `--flag value` options out of the positional arguments.
+fn parse_options(args: &[String]) -> Result<(Vec<String>, Options), String> {
+    let mut opts = Options::default();
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    let num = |v: Option<&String>, max: u8, flag: &str| -> Result<u8, String> {
+        v.and_then(|s| s.parse::<u8>().ok())
+            .filter(|&n| n <= max)
+            .ok_or_else(|| format!("{flag} needs a value 0-{max}"))
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ovc" => opts.ovc_level = num(it.next(), 9, "--ovc")?,
+            "--spi-clock" => opts.spi_clock = num(it.next(), 3, "--spi-clock")?,
+            "--no-unprotect" => opts.unprotect_before_write = false,
+            "--protect" => opts.protect_after_write = true,
+            s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
+            _ => pos.push(a.clone()),
+        }
+    }
+    Ok((pos, opts))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     let e = |x: trinkets_core::Error| x.to_string();
+    let (args, options) = parse_options(args)?;
     let cmd = args.first().map(String::as_str).unwrap_or("info");
 
+    if cmd == "search" {
+        search(&args[1..].join(" "));
+        return Ok(());
+    }
+    // Resolve the chip before touching the hardware.
+    let c = if cmd == "info" {
+        None
+    } else {
+        Some(chip(args.get(1).ok_or("missing chip name")?)?)
+    };
+
     let mut p = T48::open_first().map_err(e)?;
+    p.options = options;
     let i = &p.info;
     eprintln!(
         "{} fw {} (0x{:04x}{}) serial {} mfg {} VUSB {:.2} V {}",
         i.model.name(),
         i.firmware_str,
         i.firmware,
-        if i.firmware == trinkets_core::xgecu::t48::EXPECTED_FIRMWARE { "" } else { ", untested" },
+        if i.firmware == EXPECTED_FIRMWARE {
+            ""
+        } else {
+            ", untested"
+        },
         i.serial,
         i.mfg_date,
         i.vusb,
         if i.usb_speed == 1 { "high-speed" } else { "full-speed" }
     );
-    if cmd == "info" {
-        return Ok(());
-    }
+    let Some(c) = c else { return Ok(()) };
 
-    let c = chip(args.get(1).ok_or("missing chip name")?)?;
-    p.begin(c).map_err(e)?;
-    let result = (|| -> Result<(), String> {
-        if c.has_chip_id() {
-            let (ty, id) = p.read_id(c).map_err(e)?;
-            let ok = id == c.chip_id;
-            eprintln!("chip id 0x{id:04x} (type {ty}), expected 0x{:04x} {}", c.chip_id, if ok { "OK" } else { "MISMATCH" });
-            if !ok && cmd != "id" {
-                return Err("chip ID mismatch: check chip orientation/seating".into());
-            }
+    // The session sends END_TRANS when dropped, so every early return below
+    // powers the socket down.
+    let mut s = p.session(&c).map_err(e)?;
+    if c.has_chip_id() {
+        let (ty, id) = s.read_id(&c).map_err(e)?;
+        let ok = id == c.chip_id;
+        eprintln!(
+            "chip id 0x{id:04x} (type {ty}), expected 0x{:04x} {}",
+            c.chip_id,
+            if ok { "OK" } else { "MISMATCH" }
+        );
+        if !ok && cmd != "id" {
+            return Err("chip ID mismatch: check chip orientation/seating".into());
         }
-        match cmd {
-            "id" => Ok(()),
-            "read" => {
-                let out = args.get(2).ok_or("missing output file")?;
-                let data = p.read_code(c, progress("reading")).map_err(e)?;
-                std::fs::write(out, &data).map_err(|x| x.to_string())?;
-                eprintln!("wrote {} bytes to {out}", data.len());
-                Ok(())
-            }
-            "blank" => {
-                let data = p.read_code(c, progress("blank check")).map_err(e)?;
-                match data.iter().position(|&b| b != c.blank_value) {
-                    None => { eprintln!("chip is blank"); Ok(()) }
-                    Some(a) => Err(format!("not blank: 0x{:02x} at 0x{a:05x}", data[a])),
-                }
-            }
-            "erase" => {
-                if !c.can_erase() { return Err("chip is not electrically erasable".into()); }
-                p.erase(0, 0).map_err(e)?;
-                eprintln!("erased");
-                Ok(())
-            }
-            "write" | "verify" => {
-                let f = args.get(2).ok_or("missing input file")?;
-                let mut img = std::fs::read(f).map_err(|x| x.to_string())?;
-                if img.len() > c.code_memory_size as usize {
-                    return Err(format!("file is {} bytes, chip holds {}", img.len(), c.code_memory_size));
-                }
-                img.resize(c.code_memory_size as usize, c.blank_value);
-                if cmd == "write" {
-                    if c.can_erase() {
-                        p.erase(0, 0).map_err(e)?;
-                        eprintln!("erased");
-                    }
-                    p.write_code(c, &img, progress("writing")).map_err(e)?;
-                }
-                let back = p.read_code(c, progress("verifying")).map_err(e)?;
-                match compare(&img, &back) {
-                    None => { eprintln!("verify OK"); Ok(()) }
-                    Some((a, x, y)) => Err(format!("verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}")),
-                }
-            }
-            other => Err(format!("unknown command '{other}'")),
+    }
+    match cmd {
+        "id" => {}
+        "read" => {
+            let out = args.get(2).ok_or("missing output file")?;
+            let data = s.read_code(&c, &NO_CANCEL, progress("reading")).map_err(e)?;
+            std::fs::write(out, &data).map_err(|x| x.to_string())?;
+            eprintln!("wrote {} bytes to {out}", data.len());
         }
-    })();
-    let end = p.end().map_err(e);
-    result.and(end)
+        "blank" => {
+            let data = s.read_code(&c, &NO_CANCEL, progress("blank check")).map_err(e)?;
+            if let Some(a) = data.iter().position(|&b| b != c.blank_value) {
+                return Err(format!("not blank: 0x{:02x} at 0x{a:05x}", data[a]));
+            }
+            eprintln!("chip is blank");
+        }
+        "erase" => {
+            if !c.can_erase() {
+                return Err("chip is not electrically erasable".into());
+            }
+            s.erase(0, 0).map_err(e)?;
+            eprintln!("erased");
+        }
+        "write" | "verify" => {
+            let f = args.get(2).ok_or("missing input file")?;
+            let mut img = std::fs::read(f).map_err(|x| x.to_string())?;
+            if img.len() > c.code_memory_size as usize {
+                return Err(format!(
+                    "file is {} bytes, chip holds {}",
+                    img.len(),
+                    c.code_memory_size
+                ));
+            }
+            img.resize(c.code_memory_size as usize, c.blank_value);
+            if cmd == "write" {
+                s.program(&c, &img, true, &NO_CANCEL, progress("writing")).map_err(e)?;
+            }
+            let back = s.read_code(&c, &NO_CANCEL, progress("verifying")).map_err(e)?;
+            if let Some((a, x, y)) = compare(&img, &back) {
+                return Err(format!("verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}"));
+            }
+            eprintln!("verify OK");
+        }
+        other => return Err(format!("unknown command '{other}'")),
+    }
+    s.finish().map_err(e)
 }
 
 fn main() -> ExitCode {

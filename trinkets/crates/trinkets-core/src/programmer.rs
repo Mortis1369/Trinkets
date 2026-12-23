@@ -145,6 +145,7 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                             Model::T48 => ProgrammerKind::XgecuT48,
                             Model::T56 => ProgrammerKind::XgecuT56,
                             Model::Tl866iiPlus => ProgrammerKind::XgecuTl866iiPlus,
+                            Model::T76 => ProgrammerKind::XgecuT76,
                             Model::Unknown(_) => ProgrammerKind::XgecuT48,
                         };
                         let speed = if si.usb_speed == 1 { "HS" } else { "FS" };

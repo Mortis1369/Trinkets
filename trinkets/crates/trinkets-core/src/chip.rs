@@ -4,11 +4,28 @@
 //!
 //! Field meanings follow minipro `database.c::load_mem_device`.
 
+use std::borrow::Cow;
+
+/// Flag bits of `ChipParams::flags` (minipro `database.c`).
+pub mod flag {
+    pub const ERASE: u32 = 0x0000_0010;
+    pub const CHIP_ID: u32 = 0x0000_0020;
+    pub const DATA_MEMORY_ADDRESS: u32 = 0x0000_1000;
+    /// 16-bit data bus: code memory is addressed in words, not bytes.
+    pub const DATA_BUS_WIDTH: u32 = 0x0000_2000;
+    pub const OFF_PROTECT_BEFORE: u32 = 0x0000_4000;
+    pub const PROTECT_AFTER: u32 = 0x0000_8000;
+}
+
+/// Protocol IDs whose SPI clock the T48/T56/T76 can adjust (minipro
+/// `IC2_ALG_SPI25F_1`, `IC2_ALG_AT45D`, `IC2_ALG_SPI25F_2`).
+pub const SPI_CLOCK_PROTOCOLS: [u8; 3] = [0x03, 0x04, 0x0f];
+
 /// Raw parameters for one chip entry. These are sent mostly verbatim to the
 /// programmer in the BEGIN_TRANSACTION packet.
 #[derive(Debug, Clone)]
 pub struct ChipParams {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     /// 1 = memory, 2 = MCU, 3 = PLD, 4 = SRAM, 5 = logic, 6 = NAND, 7 = eMMC.
     pub chip_type: u8,
     pub protocol_id: u8,
@@ -42,21 +59,45 @@ impl ChipParams {
     }
 
     pub fn can_erase(&self) -> bool {
-        self.flags & 0x10 != 0
+        self.flags & flag::ERASE != 0
     }
 
     pub fn has_chip_id(&self) -> bool {
-        self.flags & 0x20 != 0
+        self.flags & flag::CHIP_ID != 0
+    }
+
+    /// Code memory is addressed in 16-bit words (block addresses are halved).
+    pub fn word_addressed(&self) -> bool {
+        self.flags & flag::DATA_BUS_WIDTH != 0
+    }
+
+    /// The chip must be unprotected before programming.
+    pub fn off_protect_before(&self) -> bool {
+        self.flags & flag::OFF_PROTECT_BEFORE != 0
+    }
+
+    /// The chip can be re-protected after programming.
+    pub fn protect_after(&self) -> bool {
+        self.flags & flag::PROTECT_AFTER != 0
+    }
+
+    /// The programmer's SPI clock can be set for this chip.
+    pub fn can_adjust_clock(&self) -> bool {
+        SPI_CLOCK_PROTOCOLS.contains(&self.protocol_id)
     }
 }
 
-/// Built-in entries used for bring-up until the full database loader lands.
+/// Built-in reference entry. Chips are normally looked up in the embedded
+/// database (`crate::db`); this constant pins a hardware-verified record for
+/// tests.
 pub mod builtin {
+    use std::borrow::Cow;
+
     use super::ChipParams;
 
     /// SST27SF512 @ DIP28, `INFOIC2PLUS` section of infoic.xml.
     pub const SST27SF512_DIP28: ChipParams = ChipParams {
-        name: "SST27SF512@DIP28",
+        name: Cow::Borrowed("SST27SF512@DIP28"),
         chip_type: 1,
         protocol_id: 0x07,
         variant: 0x3110,
@@ -75,10 +116,4 @@ pub mod builtin {
         package_details: 0x1c00_0000,
         blank_value: 0xff,
     };
-
-    pub fn find(name: &str) -> Option<&'static ChipParams> {
-        [&SST27SF512_DIP28]
-            .into_iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name) || c.name.split('@').next().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-    }
 }

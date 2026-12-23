@@ -17,6 +17,10 @@ pub enum Error {
     Bootloader,
     #[error("over-current protection tripped")]
     OverCurrent,
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("invalid chip parameters: {0}")]
+    BadChip(String),
     #[error("device reported error: {0}")]
     Device(String),
 }

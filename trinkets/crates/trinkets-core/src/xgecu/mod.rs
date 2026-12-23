@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! XGecu programmers (TL866II+, T48, T56) sharing VID 0xA466 / PID 0x0A53.
+//! The T76 (VID 0xA466 / PID 0x1A86) answers the same system-info command
+//! but uses different endpoints; it is recognised here only for reporting.
 //!
 //! USB layout (minipro `usb_nix.c`):
 //! - EP 0x01 OUT / 0x81 IN: command and response messages.
@@ -31,6 +33,7 @@ pub enum Model {
     Tl866iiPlus,
     T56,
     T48,
+    T76,
     Unknown(u8),
 }
 
@@ -40,6 +43,7 @@ impl Model {
             5 => Model::Tl866iiPlus,
             6 => Model::T56,
             7 => Model::T48,
+            8 => Model::T76,
             x => Model::Unknown(x),
         }
     }
@@ -49,6 +53,7 @@ impl Model {
             Model::Tl866iiPlus => "TL866II+".into(),
             Model::T56 => "T56".into(),
             Model::T48 => "T48".into(),
+            Model::T76 => "T76".into(),
             Model::Unknown(x) => format!("unknown ({x})"),
         }
     }
@@ -78,24 +83,32 @@ fn ascii(b: &[u8]) -> String {
 impl SystemInfo {
     fn parse(m: &[u8]) -> Result<Self> {
         if m.len() < 63 {
-            return Err(Error::Short { expected: 63, got: m.len() });
+            return Err(Error::Short {
+                expected: 63,
+                got: m.len(),
+            });
         }
         let model = Model::from_byte(m[6]);
         let firmware = u16::from_le_bytes([m[4], m[5]]);
-        let (mfg_date, device_code, serial, vusb, usb_speed) = match model {
+        let raw_v = u32::from_le_bytes([m[56], m[57], m[58], m[59]]) as u64;
+        // (mfg date, device code, serial, VUSB, USB speed, hardware version)
+        let (mfg_date, device_code, serial, vusb, usb_speed, hw) = match model {
             Model::T48 | Model::T56 => {
-                let raw = u32::from_le_bytes([m[56], m[57], m[58], m[59]]) as u64;
-                let v = (raw * 0xccf6 / 0x27000) as f32 / 100.0;
-                (ascii(&m[8..24]), ascii(&m[24..32]), ascii(&m[32..56]), v, m[60])
+                let v = (raw_v * 0xccf6 / 0x27000) as f32 / 100.0;
+                (ascii(&m[8..24]), ascii(&m[24..32]), ascii(&m[32..56]), v, m[60], 0)
             }
-            Model::Tl866iiPlus => (String::new(), ascii(&m[8..16]), ascii(&m[16..36]), 0.0, 0),
-            Model::Unknown(_) => (String::new(), String::new(), String::new(), 0.0, 0),
+            Model::T76 => {
+                let v = raw_v as f32 / 1000.0;
+                (ascii(&m[8..24]), ascii(&m[24..32]), ascii(&m[32..56]), v, m[60], 0)
+            }
+            Model::Tl866iiPlus => (String::new(), ascii(&m[8..16]), ascii(&m[16..36]), 0.0, 0, m[40]),
+            Model::Unknown(_) => (String::new(), String::new(), String::new(), 0.0, 0, 0),
         };
         Ok(SystemInfo {
             model,
             bootloader: m[4] == 0,
             firmware,
-            firmware_str: format!("00.{}.{:02}", m[5], m[4]),
+            firmware_str: format!("{:02}.{}.{:02}", hw, m[5], m[4]),
             mfg_date,
             device_code,
             serial,
@@ -145,26 +158,38 @@ impl Link {
         let n = c.actual_len;
         c.status?;
         if n != msg.len() {
-            return Err(Error::Short { expected: msg.len(), got: n });
+            return Err(Error::Short {
+                expected: msg.len(),
+                got: n,
+            });
         }
         Ok(())
     }
 
-    /// Receive a response of up to `len` bytes on EP1 IN.
+    /// Receive a response of up to `len` bytes on EP1 IN. Returns exactly the
+    /// bytes the device sent (possibly fewer than `len`).
     pub fn recv(&mut self, len: usize) -> Result<Vec<u8>> {
         self.recv_timeout(len, SLOW_TIMEOUT)
+    }
+
+    /// Like `recv`, but fails with `Error::Short` if fewer than `min` bytes
+    /// arrive, so fixed-offset parsing never reads a truncated reply.
+    pub fn recv_min(&mut self, len: usize, min: usize) -> Result<Vec<u8>> {
+        let v = self.recv(len)?;
+        if v.len() < min {
+            return Err(Error::Short {
+                expected: min,
+                got: v.len(),
+            });
+        }
+        Ok(v)
     }
 
     fn recv_timeout(&mut self, len: usize, timeout: Duration) -> Result<Vec<u8>> {
         let req = round_up(len, self.ep1_in.max_packet_size());
         let c = self.ep1_in.transfer_blocking(Buffer::new(req), timeout);
         c.status?;
-        let mut v = c.buffer.into_vec();
-        // Pad short replies so fixed-offset parsing never panics.
-        if v.len() < len {
-            v.resize(len, 0);
-        }
-        Ok(v)
+        Ok(c.buffer.into_vec())
     }
 
     /// Read exactly `len` payload bytes from EP2 IN.
@@ -174,7 +199,10 @@ impl Link {
         c.status?;
         let mut v = c.buffer.into_vec();
         if v.len() < len {
-            return Err(Error::Short { expected: len, got: v.len() });
+            return Err(Error::Short {
+                expected: len,
+                got: v.len(),
+            });
         }
         v.truncate(len);
         Ok(v)
@@ -182,11 +210,16 @@ impl Link {
 
     /// Write a payload on EP2 OUT.
     pub fn write_payload(&mut self, data: &[u8]) -> Result<()> {
-        let c = self.ep2_out.transfer_blocking(Buffer::from(data.to_vec()), SLOW_TIMEOUT);
+        let c = self
+            .ep2_out
+            .transfer_blocking(Buffer::from(data.to_vec()), SLOW_TIMEOUT);
         let n = c.actual_len;
         c.status?;
         if n != data.len() {
-            return Err(Error::Short { expected: data.len(), got: n });
+            return Err(Error::Short {
+                expected: data.len(),
+                got: n,
+            });
         }
         Ok(())
     }
@@ -196,5 +229,34 @@ impl Link {
         self.send(&[0u8; 5])?;
         let m = self.recv_timeout(80, CMD_TIMEOUT)?;
         SystemInfo::parse(&m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tl866iiplus_uses_hw_byte() {
+        let mut m = [0u8; 64];
+        m[4] = 0x56; // minor
+        m[5] = 0x04; // major
+        m[6] = 5; // TL866II+
+        m[40] = 1; // hw
+        let si = SystemInfo::parse(&m).unwrap();
+        assert_eq!(si.model, Model::Tl866iiPlus);
+        assert_eq!(si.firmware_str, "01.4.86");
+    }
+
+    #[test]
+    fn parse_t76_and_short_reply() {
+        let mut m = [0u8; 64];
+        m[4] = 1;
+        m[6] = 8;
+        m[56..60].copy_from_slice(&5000u32.to_le_bytes());
+        let si = SystemInfo::parse(&m).unwrap();
+        assert_eq!(si.model, Model::T76);
+        assert!((si.vusb - 5.0).abs() < 1e-6);
+        assert!(SystemInfo::parse(&m[..20]).is_err());
     }
 }

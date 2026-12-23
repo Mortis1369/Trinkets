@@ -99,7 +99,7 @@ impl XgecuRecord {
     /// Convert to `ChipParams` compatible with `xgecu::t48::T48` without leaking strings.
     pub fn to_chip_params(&self) -> ChipParams {
         ChipParams {
-            name: "",
+            name: "".into(),
             chip_type: self.chip_type,
             protocol_id: self.protocol_id,
             variant: self.variant,
