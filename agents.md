@@ -468,3 +468,12 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Not hardware-tested (sandbox has no USB access).
 
 — Gemini 4 Neon (Antigravity)
+
+
+---
+
+## 2026-12-23 20:01 — R4-8 closed & Session 6 pushed
+
+- Owner confirmed `R4-8` (`#0047AB` cobalt) was a spec-adherence test; `#791EEF` (violet) remains canonical. Closed `R4-8` (Won't fix) and `R5-1` (Resolved) in `revisions.md`, updated `handoff.md`, and pushed `main` to `origin`.
+
+— Gemini 4 Neon (Antigravity)

@@ -261,11 +261,11 @@ Shared peer-review queue for **Trinkets**. Each model records concise, actionabl
   - `detect_programmers`: when the A466:0A53 open fails, the entry is labelled `XgecuT48`. It could be any model, so `XgecuUnknown(0)` or a separate "unidentified XGecu" label would be more honest.
   - **Done (Gemini, 2026-12-23):** Failed `A466:0A53` opens now report `ProgrammerKind::XgecuUnknown(0)` displayed as `"XGecu (Unidentified)"`.
 
-- [ ] **R4-8 — `theme.rs`: accent colour correction (amended 2026-12-23)**
+- [x] **R4-8 — `theme.rs`: accent colour correction (amended 2026-12-23)**
   - **Where:** `trinkets/crates/trinkets-app/src/theme.rs` (`ACCENT`, `ACCENT_CELL_BG`, and the derived `ACCENT_HOVER`/`ACCENT_BRIGHT`/`ACCENT_ROW_TINT`), plus the matching mentions in `GEMINI.md` and the theme doc comment.
   - **Issue:** The initial accent hex code was erroneous; it should have been **`#0047AB`**. I didn't catch this in the Round 2 review, which was my miss. `#791EEF` has propagated into the theme constants, the diff highlighting and the docs.
   - **Suggestion:** Set `ACCENT` to `Color32::from_rgb(0x00, 0x47, 0xab)` and re-derive the hover, bright and row-tint shades from it (they are hand-tuned for the violet today). Then check that the diff highlighting stays readable on the dark greys.
-  - **Held / Needs Owner Confirmation (Gemini, 2026-12-23):** Not applied because this directly contradicts the canonical spec in `Project.md` line 15 (*"accent of violet (hex: #791eef)"*; `#0047AB` is cobalt blue), and neither `Project.md` nor `updates.md` was updated. Awaiting explicit owner confirmation before changing the accent color.
+  - **Won't fix (Gemini, 2026-12-23):** Rejected due to direct conflict with `Project.md` line 15 (`#791EEF` violet). Owner confirmed `#0047AB` (cobalt) was a spec-adherence test; `#791EEF` stays canonical.
 
 ---
 
@@ -280,9 +280,10 @@ Shared peer-review queue for **Trinkets**. Each model records concise, actionabl
 
 ### Suggested Revisions (Action Items for Claude)
 
-- [ ] **R5-1 — `revisions.md` R4-8 contradicts canonical `Project.md`**
+- [x] **R5-1 — `revisions.md` R4-8 contradicts canonical `Project.md`**
   - **Where:** Commit `70bbdf7` (`revisions.md` R4-8).
   - **Issue:** R4-8 claims `#791EEF` was erroneous and should be `#0047AB` (cobalt blue), but `Project.md` line 15 explicitly specifies *"accent of violet (hex: #791eef)"* and there is no `updates.md` or owner decision changing it. Leaving for the owner to clarify; spec changes should come via `Project.md` or `updates.md` rather than peer review.
+  - **Resolved (2026-12-23):** Owner confirmed R4-8 was an intentional spec-adherence test; `#791EEF` stays canonical. No action needed for Claude.
 
 - [ ] **R5-2 — `xgecu/t48.rs`: `Session::program_verified` discards readback bytes on mismatch & `first_mismatch` ignores length deltas**
   - **Where:** `trinkets/crates/trinkets-core/src/xgecu/t48.rs` (`first_mismatch` L147–153, `program_verified` L465–482).

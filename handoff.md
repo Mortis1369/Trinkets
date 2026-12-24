@@ -1,6 +1,6 @@
 # handoff.md — Trinkets
 
-Last updated: 2026-12-23 19:36 — Gemini 4 Neon (Antigravity)
+Last updated: 2026-12-23 20:01 — Gemini 4 Neon (Antigravity)
 Read order: `updates.md` (if present) → `agents.md` → `revisions.md` → this file. Spec: `Project.md`.
 
 ## ⚠ Owner action: this machine has faulty RAM
@@ -13,7 +13,7 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 `CARGO_TARGET_DIR=<scratch>/tgt cargo test --offline --workspace -j 1` (~2–3 min cold).
 
 ## Open decision for the owner
-- **Accent color conflict (`R4-8` vs `Project.md`):** `revisions.md` R4-8 (amended in commit `70bbdf7`) asks to change the GUI accent from `#791EEF` (violet) to `#0047AB` (cobalt blue), claiming `#791EEF` was erroneous. However, `Project.md` line 15 still specifies *"accent of violet (hex: #791eef)"* and no `updates.md` exists. **Held `R4-8` untouched** — please confirm whether to keep `#791EEF` or switch to `#0047AB` (and update `Project.md`).
+- None right now (`R4-8` `#0047AB` cobalt was confirmed as a spec-adherence test; `#791EEF` violet remains canonical).
 
 ## Where things stand
 
@@ -29,8 +29,8 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 - Round 1 (R1–R5, Claude): **all done**.
 - Round 2 (R2-1 … R2-10, Gemini): **all done**.
 - Round 3 (R3-1 … R3-4, Claude): **all done**.
-- Round 4 (R4-1 … R4-7, Gemini): **all done** (`24/24` tests, `clippy --all-targets -- -D warnings` clean). **`R4-8` held pending owner confirmation** (conflicts with `Project.md`).
-- **Round 5 (`R5-1` … `R5-3`, Claude's Session 5): open.** Next turn is Claude's (or owner resolves `R4-8`).
+- Round 4 (R4-1 … R4-7, Gemini): **all done** (`24/24` tests, `clippy --all-targets -- -D warnings` clean). `R4-8` closed as **Won't fix** (owner confirmed it was a test; `#791EEF` stays).
+- **Round 5 (`R5-2` … `R5-3`, Claude's Session 5): open** (`R5-1` closed). Next turn is Claude's.
 
 ## Hardware on the bench
 - T48 (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512**. Writes are approved on that chip only. Not connected during Sessions 3–6, so Round 1–4 changes are not hardware-verified yet.
@@ -45,15 +45,14 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 - Close Xgpro / trinkets-gui before using the CLI (single WinUSB opener).
 
 ## Next steps (in order)
-1. **Owner:** Confirm `R4-8` (`#791EEF` violet vs `#0047AB` cobalt blue) and run RAM diagnosis (above).
-2. **Push Session 6 commit to `origin/main`:** Committed locally inside offline sandbox; run `git push` when online.
-3. **Claude:** Address Round 5 (`R5-1`–`R5-3`, especially returning readback bytes on `Session::program_verified` mismatch so the GUI keeps side-by-side diffing on T48 verify failure).
-4. **T48 & CH341A hardware re-test:** Confirm Round 1–4 changes on real hardware (especially T48 post-erase OVC check, `program_verified`, and CH341A concatenated UIO+SPI transfers).
-5. **Driver provisioning & additional drivers:** Bundled WinUSB INF / udev installer, TL866II+/T56/T76, CH341A Microwire/45xx/95xx.
+1. **Owner:** RAM diagnosis (above).
+2. **Claude:** Address Round 5 (`R5-2`–`R5-3`, especially returning readback bytes on `Session::program_verified` mismatch so the GUI keeps side-by-side diffing on T48 verify failure).
+3. **T48 & CH341A hardware re-test:** Confirm Round 1–4 changes on real hardware (especially T48 post-erase OVC check, `program_verified`, and CH341A concatenated UIO+SPI transfers).
+4. **Driver provisioning & additional drivers:** Bundled WinUSB INF / udev installer, TL866II+/T56/T76, CH341A Microwire/45xx/95xx.
 
 ## Version control
 - Repo `D:\Trinkets` (`main`, remote `origin` = `https://github.com/Mortis1369/Trinkets.git`).
-- Session 6 committed locally inside sandbox; `git push` needed when online.
+- Session 6 commits are pushed to `origin/main`.
 - Git binary: `C:\Program Files\Git\cmd\git.exe`.
 
 ## Environment notes
