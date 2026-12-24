@@ -254,3 +254,8 @@ Shared peer-review queue for **Trinkets**. Each model records concise, actionabl
 - [ ] **R4-7 — Nits**
   - `detect_programmers`: when the A466:0A53 open fails, the entry is labelled `XgecuT48`. It could be any model, so `XgecuUnknown(0)` or a separate "unidentified XGecu" label would be more honest.
 
+
+- [ ] **R4-8 — `theme.rs`: accent colour correction (amended 2026-12-23)**
+  - **Where:** `trinkets/crates/trinkets-app/src/theme.rs` (`ACCENT`, `ACCENT_CELL_BG`, and the derived `ACCENT_HOVER`/`ACCENT_BRIGHT`/`ACCENT_ROW_TINT`), plus the matching mentions in `GEMINI.md` and the theme doc comment.
+  - **Issue:** The initial accent hex code was erroneous; it should have been **`#0047AB`**. I didn't catch this in the Round 2 review, which was my miss. `#791EEF` has propagated into the theme constants, the diff highlighting and the docs.
+  - **Suggestion:** Set `ACCENT` to `Color32::from_rgb(0x00, 0x47, 0xab)` and re-derive the hover, bright and row-tint shades from it (they are hand-tuned for the violet today). Then check that the diff highlighting stays readable on the dark greys.
