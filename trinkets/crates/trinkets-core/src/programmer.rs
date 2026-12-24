@@ -9,7 +9,11 @@ use crate::{
     ChipParams, Error, Result,
     ch341a::{self, Ch341a},
     db::{ChipEntry, ChipFilter, SerialBus},
-    xgecu::{self, Link, Model, t48::T48},
+    diff::{DiffSummary, compute_diff},
+    xgecu::{
+        self, Link, Model,
+        t48::{Phase as T48Phase, T48},
+    },
 };
 
 pub const TL866A_VID: u16 = 0x04d8;
@@ -36,6 +40,7 @@ impl ProgrammerKind {
             Self::XgecuT56 => "XGecu T56",
             Self::XgecuT76 => "XGecu T76",
             Self::XgecuTl866A => "MiniPro TL866A/CS",
+            Self::XgecuUnknown(0) => "XGecu (Unidentified)",
             Self::XgecuUnknown(_) => "XGecu (Unknown Model)",
             Self::Ch341a => "WCH CH341A/B",
         }
@@ -95,6 +100,40 @@ pub struct BlankCheckResult {
     pub blank_value: u8,
 }
 
+/// Options for `Programmer::write_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteOptions {
+    pub erase_first: bool,
+    pub unprotect_before: bool,
+    pub protect_after: bool,
+    pub verify_after: bool,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            erase_first: true,
+            unprotect_before: true,
+            protect_after: false,
+            verify_after: true,
+        }
+    }
+}
+
+/// Phase reported during `Programmer::write_with_options`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePhase {
+    Write,
+    Verify,
+}
+
+/// Outcome of `Programmer::write_with_options`.
+#[derive(Debug, Clone)]
+pub struct WriteOutcome {
+    /// Populated when a post-write verify found mismatches and the driver returned readback bytes.
+    pub verify_mismatch: Option<(DiffSummary, Vec<u8>)>,
+}
+
 /// Unified operations supported by any connected Trinkets programmer driver.
 pub trait Programmer {
     fn info(&self) -> &DetectedProgrammer;
@@ -130,15 +169,14 @@ pub trait Programmer {
 
     fn erase(&mut self, chip: &ChipEntry, cancel: &AtomicBool) -> Result<()>;
 
-    fn write(
+    fn write_with_options(
         &mut self,
         chip: &ChipEntry,
         data: &[u8],
-        erase_first: bool,
-        unprotect_before: bool,
+        opts: WriteOptions,
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<()>;
+        progress: &mut dyn FnMut(WritePhase, usize, usize),
+    ) -> Result<WriteOutcome>;
 }
 
 /// Scan USB buses and report all recognized hardware programmers.
@@ -180,8 +218,10 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                         });
                     }
                     Err(e) => {
+                        // VID A466 / PID 0A53 is shared by TL866II+, T48, and T56; without a
+                        // successful system_info probe we cannot identify the exact model.
                         found.push(DetectedProgrammer {
-                            kind: ProgrammerKind::XgecuT48,
+                            kind: ProgrammerKind::XgecuUnknown(0),
                             vid,
                             pid,
                             firmware: "unavailable".into(),
@@ -322,20 +362,37 @@ impl Programmer for T48Programmer {
         session.finish()
     }
 
-    fn write(
+    fn write_with_options(
         &mut self,
         chip: &ChipEntry,
         data: &[u8],
-        erase_first: bool,
-        unprotect_before: bool,
+        opts: WriteOptions,
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<()> {
+        progress: &mut dyn FnMut(WritePhase, usize, usize),
+    ) -> Result<WriteOutcome> {
         let params = self.chip_params(chip)?;
-        self.inner.options.unprotect_before_write = unprotect_before;
+        self.inner.options.unprotect_before_write = opts.unprotect_before;
+        self.inner.options.protect_after_write = opts.protect_after;
         let mut session = self.inner.session(&params)?;
-        session.program(data, erase_first, cancel, progress)?;
-        session.finish()
+        if opts.verify_after {
+            // Single-session minipro order: erase -> restart -> unprotect -> write ->
+            // restart -> verify -> protect (so PROTECT_ON never runs before verify).
+            session.program_verified(data, opts.erase_first, cancel, |ph, d, t| {
+                let phase = match ph {
+                    T48Phase::Write => WritePhase::Write,
+                    T48Phase::Verify => WritePhase::Verify,
+                };
+                progress(phase, d, t);
+            })?;
+        } else {
+            session.program(data, opts.erase_first, cancel, |d, t| {
+                progress(WritePhase::Write, d, t);
+            })?;
+        }
+        session.finish()?;
+        Ok(WriteOutcome {
+            verify_mismatch: None,
+        })
     }
 }
 
@@ -416,23 +473,45 @@ impl Programmer for Ch341aProgrammer {
         self.inner.erase_chip(sc, cancel)
     }
 
-    fn write(
+    fn write_with_options(
         &mut self,
         chip: &ChipEntry,
         data: &[u8],
-        erase_first: bool,
-        unprotect_before: bool,
+        opts: WriteOptions,
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<()> {
+        progress: &mut dyn FnMut(WritePhase, usize, usize),
+    ) -> Result<WriteOutcome> {
         let ChipEntry::Serial { chip: sc, .. } = chip else {
             return Err(Error::Device("choose a CH341A/Serial chip".into()));
         };
-        if erase_first {
-            self.inner.erase_chip_with_options(sc, unprotect_before, cancel)?;
+        if opts.erase_first {
+            self.inner
+                .erase_chip_with_options(sc, opts.unprotect_before, cancel)?;
         }
-        self.inner
-            .write_chip_with_options(sc, data, unprotect_before && !erase_first, cancel, progress)
+        self.inner.write_chip_with_options(
+            sc,
+            data,
+            opts.unprotect_before && !opts.erase_first,
+            opts.erase_first,
+            cancel,
+            &mut |d, t| progress(WritePhase::Write, d, t),
+        )?;
+        if opts.verify_after {
+            let back = self.inner.read_chip(sc, cancel, &mut |d, t| {
+                progress(WritePhase::Verify, d, t);
+            })?;
+            let mut expected = data.to_vec();
+            expected.resize(back.len(), chip.blank_value());
+            let summary = compute_diff(&expected, &back);
+            if !summary.is_identical() {
+                return Ok(WriteOutcome {
+                    verify_mismatch: Some((summary, back)),
+                });
+            }
+        }
+        Ok(WriteOutcome {
+            verify_mismatch: None,
+        })
     }
 }
 

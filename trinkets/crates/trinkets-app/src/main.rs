@@ -19,7 +19,8 @@ use trinkets_core::{
     ProgrammerKind,
     db::ChipRef,
     diff::compute_diff,
-    hexfile::{decode_image, encode_intel_hex},
+    hexfile::{LoadAddressMode, decode_image_with_mode, encode_intel_hex},
+    programmer::WriteOptions,
 };
 
 use crate::{
@@ -106,11 +107,13 @@ struct TrinketsApp {
     read_target: BufferSlot,
     hex_state: HexViewState,
 
-    // Programmer op options
+    // Programmer & file options
     erase_before_write: bool,
     unprotect_before_write: bool,
+    protect_after_write: bool,
     verify_after_write: bool,
     skip_id_check: bool,
+    rebase_hex_to_lowest: bool,
     busy_label: Option<String>,
     progress: (usize, usize),
 
@@ -153,8 +156,10 @@ impl TrinketsApp {
             hex_state: HexViewState::default(),
             erase_before_write: true,
             unprotect_before_write: true,
+            protect_after_write: false,
             verify_after_write: true,
             skip_id_check: false,
+            rebase_hex_to_lowest: false,
             busy_label: None,
             progress: (0, 0),
             show_console: true,
@@ -273,8 +278,13 @@ impl TrinketsApp {
             .selected_chip
             .as_ref()
             .map_or(0xff, ChipEntry::blank_value);
+        let addr_mode = if self.rebase_hex_to_lowest {
+            LoadAddressMode::RebaseToLowest
+        } else {
+            LoadAddressMode::Absolute
+        };
         match std::fs::read(&path) {
-            Ok(raw) => match decode_image(&path, &raw, blank) {
+            Ok(raw) => match decode_image_with_mode(&path, &raw, blank, addr_mode) {
                 Ok(img) => {
                     let label = path
                         .file_name()
@@ -282,6 +292,11 @@ impl TrinketsApp {
                         .unwrap_or_else(|| path.display().to_string());
                     let len = img.data.len();
                     let fmt_label = img.format.label();
+                    let rebase_note = if img.base_address != 0 {
+                        format!(", rebased from 0x{:08X}", img.base_address)
+                    } else {
+                        String::new()
+                    };
                     let buf = BinaryBuffer::from_bytes(label.clone(), Some(path), img.data);
                     match slot {
                         BufferSlot::A => self.buf_a = buf,
@@ -293,7 +308,9 @@ impl TrinketsApp {
                     self.recompute_diff();
                     self.log(
                         LogLevel::Ok,
-                        format!("Loaded {label} ({len} bytes, {fmt_label}) into Buffer {slot:?}"),
+                        format!(
+                            "Loaded {label} ({len} bytes, {fmt_label}{rebase_note}) into Buffer {slot:?}"
+                        ),
                     );
                 }
                 Err(e) => self.log(
@@ -757,6 +774,10 @@ impl TrinketsApp {
                 self.save_buffer_a();
             }
         });
+        ui.checkbox(&mut self.rebase_hex_to_lowest, "Rebase HEX")
+            .on_hover_text(
+                "Shift Intel HEX / S-Record addresses so the lowest address loads at 0x0000 (e.g. STM32 0x08000000, PIC32 0x1FC00000)",
+            );
 
         ui.add_space(8.0);
 
@@ -851,7 +872,9 @@ impl TrinketsApp {
             ui.checkbox(&mut self.erase_before_write, "Erase first");
             ui.checkbox(&mut self.verify_after_write, "Verify after");
             ui.checkbox(&mut self.unprotect_before_write, "Unprotect")
-                .on_hover_text("Clear write-protect bits before programming (preserves QE/SRWD on SPI)");
+                .on_hover_text("Clear write-protect bits before programming (preserves QE/SRWD on SPI; uses EWSR 0x50 only on SST 0xBF parts)");
+            ui.checkbox(&mut self.protect_after_write, "Protect after")
+                .on_hover_text("Re-enable chip write protection after write/verify (T48 chips flagged protect_after)");
             ui.checkbox(&mut self.skip_id_check, "Skip ID check")
                 .on_hover_text("Bypass chip ID verification before Erase/Write (use with caution)");
         });
@@ -1059,10 +1082,11 @@ impl TrinketsApp {
                             ));
                             ui.label(
                                 RichText::new(format!(
-                                    "Erase: {}  •  Unprotect: {}  •  Verify: {}  •  ID check: {}",
+                                    "Erase: {}  •  Unprotect: {}  •  Verify: {}  •  Protect: {}  •  ID check: {}",
                                     self.erase_before_write,
                                     self.unprotect_before_write,
                                     self.verify_after_write,
+                                    self.protect_after_write,
                                     !self.skip_id_check
                                 ))
                                 .small()
@@ -1092,9 +1116,12 @@ impl TrinketsApp {
                                         self.worker.send(WorkerCmd::Write {
                                             chip,
                                             data: self.buf_a.data.clone(),
-                                            erase_first: self.erase_before_write,
-                                            unprotect_before: self.unprotect_before_write,
-                                            verify_after: self.verify_after_write,
+                                            options: WriteOptions {
+                                                erase_first: self.erase_before_write,
+                                                unprotect_before: self.unprotect_before_write,
+                                                protect_after: self.protect_after_write,
+                                                verify_after: self.verify_after_write,
+                                            },
                                             skip_id_check: self.skip_id_check,
                                             preferred,
                                         });

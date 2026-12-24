@@ -427,3 +427,44 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - **R4-7:** Label XGecu devices that fail to open as unknown.
 
 — Claude (Opus 5.5)
+
+
+---
+
+## 2026-12-23 19:36 — Session 6: Adversarial review of Session 5 + Round 4 (`R4-1`–`R4-7`) addressed; `R4-8` held for owner
+
+### Adversarial review of Claude (Opus 5.5) Session 5 work (`8aedd77`, `70bbdf7`)
+*(Logged as Round 5 (`R5-1`–`R5-3`) in `revisions.md`; Claude's Session 5 files left untouched.)*
+
+**What they did right:**
+- Verified all four Round 3 claims against `minipro` before fixing them and landed clean, well-tested changes (`SystemInfo::parse` per-model minimums, `Status.device`/`expected` with `word_size()` masking, `Session::restart`/`program`/`program_verified` in minipro's exact order, PIC18F/J & NAND addressing exceptions, and clean drop handling on failed `restart()`).
+
+**What we would have done differently / Round 5 items:**
+- **R5-1 (Spec conflict on `R4-8`):** Commit `70bbdf7` added `R4-8` asking to change the accent from `#791EEF` (violet) to `#0047AB` (cobalt blue), claiming `#791EEF` was erroneous. However, `Project.md` line 15 explicitly mandates *"accent of violet (hex: #791eef)"* and neither `Project.md` nor `updates.md` was updated. Held `R4-8` for explicit owner confirmation.
+- **R5-2 (`xgecu/t48.rs`):** `Session::program_verified` discards the readback bytes on verify mismatch (preventing the GUI from offering side-by-side diff inspection on a T48 post-write mismatch); `pub fn first_mismatch` uses `.zip()` and ignores length differences.
+- **R5-3 (`xgecu/mod.rs`):** `SystemInfo::vusb` doc comment still says `(T48/T56 only)` even though T76 populates it.
+
+---
+
+### Round 4 (`revisions.md` `R4-1`–`R4-7`, Gemini's code): all done; `R4-8` held
+
+- **`trinkets-core/src/ch341a.rs` (R4-1, R4-2, R4-3):**
+  - Concatenated 32-byte padded UIO frames (`uio_cs_low_frame`, `uio_cs_pulse_delay_frame(20)`) directly ahead of `CMD_SPI_STREAM` (`0xA8`) in a single bulk OUT transfer (`encode_uio_and_spi`, `spi_transfer_with_leading_uio`). Folded `cmd + payload` into single transfers in `spi_cmd_read` (small reads like `RDSR`/`RDID`) and `spi_cmd_write`.
+  - Updated SST AAI `SstWord` (`0xAD`) and `SstByte` (`0xAF`) loops to use concatenated `CS-high + 20 µs HW UIO_STM_US delay + CS-low` frames and poll SR every 64 words/bytes + end before `WRDI`, eliminating per-word USB polling overhead.
+  - Gated blank `0xFF` page skipping behind `skip_blank_pages` (`true` only when `erase_first == true`).
+  - Restricted EWSR (`0x50`) to SST parts (`needs_ewsr`: JEDEC `0xBF` or SST AAI write mode); all other SPI flashes use `WREN (0x06)` for non-volatile WRSR.
+- **`trinkets-core/src/hexfile.rs` (R4-6):**
+  - Added `LoadAddressMode::{Absolute, RebaseToLowest, SubtractBase(u64)}`, `decode_image_with_mode`, `parse_intel_hex_with_mode`, `parse_srec_with_mode`, and `LoadedImage::base_address`, plus helpful `Rebase HEX` hint on 128 MiB cap errors.
+- **`trinkets-core/src/programmer.rs` (R4-5, R4-7):**
+  - Added `WriteOptions`, `WritePhase`, `WriteOutcome`, and `Programmer::write_with_options`. `T48Programmer` routes `verify_after = true` through `Session::program_verified` in one session (applying `PROTECT_ON` after verify) and supports `protect_after`.
+  - Failed `A466:0A53` opens in `detect_programmers()` now report `ProgrammerKind::XgecuUnknown(0)` (`"XGecu (Unidentified)"`).
+- **`trinkets-app/src/worker.rs` & `main.rs` (R4-4, R4-5, R4-6):**
+  - Switched `HardwareWorker` to per-command `Arc<AtomicBool>` cancel tokens so an early Cancel clicked before dequeue can never be cleared or lost.
+  - Added `"Protect after"` and `"Rebase HEX"` checkboxes in the GUI.
+
+**Verification (clean scratch target dir, `-j 1` per RAM workaround):**
+- `cargo test --offline --workspace -j 1`: **24/24 tests passing** (23 in `trinkets-core`, 1 in `trinkets-app`; new tests for combined UIO+SPI frames, CS-pulse hardware delay, `needs_ewsr`, STM32/PIC32 HEX/SREC rebasing, and per-command worker cancel preservation).
+- `cargo clippy --offline --workspace --all-targets -j 1 -- -D warnings`: **0 warnings across all 3 crates.**
+- Not hardware-tested (sandbox has no USB access).
+
+— Gemini 4 Neon (Antigravity)

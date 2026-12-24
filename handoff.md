@@ -1,10 +1,10 @@
 # handoff.md — Trinkets
 
-Last updated: 2026-12-23 18:54 — Claude (Opus 5.5)
+Last updated: 2026-12-23 19:36 — Gemini 4 Neon (Antigravity)
 Read order: `updates.md` (if present) → `agents.md` → `revisions.md` → this file. Spec: `Project.md`.
 
 ## ⚠ Owner action: this machine has faulty RAM
-A userspace memory test found **1,199 bit errors at 83 repeatable locations** (details in `agents.md`, Session 3). This explains the random rustc crashes, and probably the 12/20 Windows Update crashes. Suggested order:
+A userspace memory test found **1,199 bit errors at 83 repeatable locations** (details in `agents.md`, Session 3). Suggested order:
 1. Run **MemTest86** (bootable USB) or `mdsched.exe` to confirm, then test **each 32 GB stick alone** to find the bad one. Also try reseating both sticks.
 2. Until fixed: don't trust large file copies or chip images written on this machine. Re-verify chip writes on a known-good machine if they matter.
 3. After replacing the RAM, run `sfc /scannow` and `DISM /Online /Cleanup-Image /RestoreHealth`, then `cargo clean` in `trinkets/` (the old `target/` is corrupted).
@@ -12,24 +12,28 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 **Build workaround for agents (until the RAM is fixed):** use a fresh target dir and one job, e.g.
 `CARGO_TARGET_DIR=<scratch>/tgt cargo test --offline --workspace -j 1` (~2–3 min cold).
 
+## Open decision for the owner
+- **Accent color conflict (`R4-8` vs `Project.md`):** `revisions.md` R4-8 (amended in commit `70bbdf7`) asks to change the GUI accent from `#791EEF` (violet) to `#0047AB` (cobalt blue), claiming `#791EEF` was erroneous. However, `Project.md` line 15 still specifies *"accent of violet (hex: #791eef)"* and no `updates.md` exists. **Held `R4-8` untouched** — please confirm whether to keep `#791EEF` or switch to `#0047AB` (and update `Project.md`).
+
 ## Where things stand
 
 | Stage | Status |
 |---|---|
-| Build env | Done (JDK 25, VS 2022 BT + ATL, Rust 1.100.1, Python 3.13, Git). Parallel builds are unreliable because of the RAM fault; use `-j 1`. |
+| Build env | Done (JDK 25, VS 2022 BT + ATL, Rust 1.100.1, Python 3.13, Git). Parallel builds are unreliable due to the RAM fault; use `-j 1`. |
 | Stage 1: Ghidra & Xgpro dump | Done. |
-| Stage 2: Protocol docs & DB | Done. Embedded 208 KB chip DB (32,659 XGecu aliases, 913 serial). Provenance hashes recorded in `tools/build_chipdb.py`. |
-| Stage 2: Core drivers | T48: Rounds 1 and 3 done (per-model sysinfo lengths, device/expected status fields, `Session::restart`/`program`/`program_verified` in minipro order, PIC18/NAND addressing, OVC check after erase). **Needs a hardware re-test.** CH341A: Round 2 fixes done (SST AAI `0xAD`/`0xAF`, bounded `wait_ready`, QE-safe BP-only unprotect, I2C page-aligned writes, 128-packet batched SPI via `nusb`). Unit-tested (21/21 pass); awaits real CH341A hardware test. Round 4 lists speed and edge-case items. |
-| Stage 3: GUI & CI | Round 2 done: `T48Programmer` delegates to `T48::session`/`program`/`read_code`, programmer picker + real open errors, pre-Erase/pre-Write ID check, Intel HEX & S-Record loader/saver, built-in egui file browser fallback, unsaved-buffer & Buffer B mismatch guards, `eframe` `wayland`+`x11` enabled, `.github/workflows/ci.yml` added, `cargo clippy --workspace --all-targets -- -D warnings` clean. |
+| Stage 2: Protocol docs & DB | Done. Embedded 208 KB chip DB (32,659 XGecu aliases, 913 serial). Provenance hashes in `tools/build_chipdb.py`. |
+| Stage 2: Core drivers | T48: Rounds 1 & 3 done (`Session::restart`/`program`/`program_verified`, PIC18/NAND addressing, OVC check after erase). **Needs hardware re-test.** CH341A: Rounds 2 & 4 done (concatenated UIO+SPI bulk OUT, 20 µs HW CS-pulse AAI loops with 64-word SR polling, blank-page skip only when erased, SST-only EWSR `0x50`, I2C page-aligned writes, 128-packet batched SPI). **24/24 tests pass, clippy clean.** |
+| Stage 3: GUI & CI | Rounds 2 & 4 done: `T48Programmer` routes `verify_after` through `Session::program_verified` with `"Protect after"` option, per-command worker cancel tokens, `"Rebase HEX"` for STM32/PIC32 HEX & S-Record images, honest `"XGecu (Unidentified)"` on failed USB open, built-in egui file browser fallback, unsaved-buffer & Buffer B guards, 3-OS CI matrix. |
 
 ## Revisions queue (`revisions.md`)
-- Round 1 (R1–R5, Claude's code): **all done**.
-- Round 2 (R2-1 … R2-10, Gemini's code): **all done** (20/20 unit tests pass, clippy clean).
-- Round 3 (R3-1 … R3-4, Claude's code): **all done** (21/21 tests, clippy clean).
-- **Round 4 (R4-1 … R4-7, Gemini's Session 4 code): open.** Next turn is Gemini's. Most important: R4-1 (CH341A per-command USB overhead makes SST AAI writes take hours), R4-2 (0xFF page skip without erase), R4-4 (lost Cancel).
+- Round 1 (R1–R5, Claude): **all done**.
+- Round 2 (R2-1 … R2-10, Gemini): **all done**.
+- Round 3 (R3-1 … R3-4, Claude): **all done**.
+- Round 4 (R4-1 … R4-7, Gemini): **all done** (`24/24` tests, `clippy --all-targets -- -D warnings` clean). **`R4-8` held pending owner confirmation** (conflicts with `Project.md`).
+- **Round 5 (`R5-1` … `R5-3`, Claude's Session 5): open.** Next turn is Claude's (or owner resolves `R4-8`).
 
 ## Hardware on the bench
-- T48 (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512**. Writes are approved on that chip only. **Not connected during Sessions 3–4**, so Round 1 & Round 2 changes are not hardware-verified yet.
+- T48 (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512**. Writes are approved on that chip only. Not connected during Sessions 3–6, so Round 1–4 changes are not hardware-verified yet.
 - Re-test when plugged in:
   ```
   trinkets id sst27sf512
@@ -41,15 +45,16 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 - Close Xgpro / trinkets-gui before using the CLI (single WinUSB opener).
 
 ## Next steps (in order)
-1. Owner: RAM diagnosis (above).
-2. Gemini: address Round 4 (`R4-1` … `R4-7`) in `revisions.md`.
-3. T48 hardware re-test of Round 1–3 changes (CLI + GUI) once the T48 is plugged back in. In particular, confirm the new status query after ERASE and the restart-before-verify in `trinkets write`.
-4. Driver provisioning: bundled WinUSB INF / helper for CH341A on Windows, Linux udev installer script, macOS packaging.
-5. More drivers: TL866II+/T56 (EP2+EP3 interleave, `.alg` upload), T76, CH341A Microwire/45xx/95xx.
+1. **Owner:** Confirm `R4-8` (`#791EEF` violet vs `#0047AB` cobalt blue) and run RAM diagnosis (above).
+2. **Push Session 6 commit to `origin/main`:** Committed locally inside offline sandbox; run `git push` when online.
+3. **Claude:** Address Round 5 (`R5-1`–`R5-3`, especially returning readback bytes on `Session::program_verified` mismatch so the GUI keeps side-by-side diffing on T48 verify failure).
+4. **T48 & CH341A hardware re-test:** Confirm Round 1–4 changes on real hardware (especially T48 post-erase OVC check, `program_verified`, and CH341A concatenated UIO+SPI transfers).
+5. **Driver provisioning & additional drivers:** Bundled WinUSB INF / udev installer, TL866II+/T56/T76, CH341A Microwire/45xx/95xx.
 
 ## Version control
-- Repo `D:\Trinkets` (`main`), remote `origin` = `https://github.com/Mortis1369/Trinkets.git`.
-- Session 5 (Round 3 fixes + Round 4 review) is committed and pushed on `main` (`8aedd77`).
+- Repo `D:\Trinkets` (`main`, remote `origin` = `https://github.com/Mortis1369/Trinkets.git`).
+- Session 6 committed locally inside sandbox; `git push` needed when online.
+- Git binary: `C:\Program Files\Git\cmd\git.exe`.
 
 ## Environment notes
 - MSVC: `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207`.

@@ -115,6 +115,57 @@ pub fn decode_spi_bytes(rx: &[u8]) -> Vec<u8> {
     rx.iter().map(|b| b.reverse_bits()).collect()
 }
 
+/// Pad a UIO command sequence to a full 32-byte USB frame so a following `CMD_SPI_STREAM`
+/// packet starts cleanly on a 32-byte boundary inside a single bulk OUT transfer.
+pub fn uio_padded_frame(ops: &[u8]) -> [u8; PACKET_LEN] {
+    assert!(!ops.is_empty() && ops.len() < PACKET_LEN);
+    let mut frame = [UIO_STM_END; PACKET_LEN];
+    frame[0] = CMD_UIO_STREAM;
+    frame[1..1 + ops.len()].copy_from_slice(ops);
+    frame
+}
+
+/// Build a 32-byte padded UIO frame that asserts SPI CS0 low (`D0 = 0`).
+pub fn uio_cs_low_frame() -> [u8; PACKET_LEN] {
+    uio_padded_frame(&[UIO_STM_OUT, UIO_STM_DIR | SPI_DIR_MASK, UIO_STM_END])
+}
+
+/// Build a 32-byte padded UIO frame that deasserts CS0 high, waits `delay_us` microseconds
+/// in CH341A hardware (`UIO_STM_US`, 0..=63 µs), and reasserts CS0 low for the next SPI command.
+/// Used between SST25VF AAI words (`Tbp <= 10 µs`) to avoid per-word USB round trips.
+pub fn uio_cs_pulse_delay_frame(delay_us: u8) -> [u8; PACKET_LEN] {
+    let us = delay_us.min(63);
+    uio_padded_frame(&[
+        UIO_STM_OUT | 0x01,
+        UIO_STM_DIR | SPI_DIR_MASK,
+        0xc0 | us,
+        UIO_STM_OUT,
+        UIO_STM_END,
+    ])
+}
+
+/// Concatenate a leading 32-byte UIO frame (e.g. CS low or CS-pulse+delay) with one or more
+/// `CMD_SPI_STREAM` packets into a single bulk OUT transfer.
+pub fn encode_uio_and_spi(leading_uio: [u8; PACKET_LEN], tx: &[u8]) -> Vec<u8> {
+    let spi = encode_spi_batch(tx);
+    let mut out = Vec::with_capacity(PACKET_LEN + spi.len());
+    out.extend_from_slice(&leading_uio);
+    out.extend_from_slice(&spi);
+    out
+}
+
+/// Whether a SPI flash chip requires EWSR (`0x50`) before WRSR (`0x01`).
+/// Only SST (JEDEC manufacturer `0xBF`, e.g. SST25VFxxx) needs `0x50`; on Winbond/GigaDevice
+/// `0x50` is "Write Enable for Volatile SR", which would make BP unprotect temporary.
+pub fn needs_ewsr(chip_id: u32, write_mode: SpiWriteMode) -> bool {
+    if write_mode != SpiWriteMode::Page {
+        return true;
+    }
+    let mfc_24 = (chip_id >> 16) & 0xff;
+    let mfc_16 = (chip_id >> 8) & 0xff;
+    mfc_24 == 0xbf || (mfc_24 == 0 && mfc_16 == 0xbf)
+}
+
 /// Compute the new Status Register 1 value to clear only block-protection bits (`SR_BP_MASK`),
 /// preserving bit 6 (Macronix QE) and bit 7 (SRWD/SRP0). Returns `None` if already unprotected.
 pub fn compute_unprotected_sr(sr: u8) -> Option<u8> {
@@ -319,10 +370,10 @@ impl Ch341a {
         self.bulk_write(&uio_tristate_packet())
     }
 
-    /// Full-duplex SPI transaction: asserts CS0 low, streams `tx`, deasserts CS0 high.
+    /// Full-duplex SPI transaction: asserts CS0 low + streams `tx` (leading CS-low UIO frame
+    /// concatenated into the first bulk OUT transfer), then deasserts CS0 high.
     pub fn spi_transfer(&mut self, tx: &[u8]) -> Result<Vec<u8>> {
-        self.bulk_write(&uio_cs_packet(true))?;
-        let res = self.spi_transfer_raw(tx);
+        let res = self.spi_transfer_with_leading_uio(Some(uio_cs_low_frame()), tx);
         let _ = self.bulk_write(&uio_cs_packet(false));
         res
     }
@@ -330,12 +381,23 @@ impl Ch341a {
     /// Stream `tx` over CH341A SPI using batched concurrent USB IN/OUT transfers
     /// (up to `SPI_BATCH_PACKETS` = 128 packets / 3,968 bytes per round trip).
     ///
-    /// One 32-byte IN URB is queued per 32-byte OUT packet *before* submitting OUT,
+    /// When `leading_uio` is `Some(frame)`, that 32-byte UIO packet (e.g. CS assert or
+    /// CS-high + hardware µs delay + CS-low) is prepended directly to the first bulk OUT
+    /// buffer so it shares the same USB transfer as the SPI stream.
+    ///
+    /// One 32-byte IN URB is queued per 32-byte SPI OUT packet *before* submitting OUT,
     /// because each 31-byte CH341A SPI IN reply is a short USB packet (< 32 B MPS)
     /// that completes a single URB and CH341A's internal FIFO stalls OUT if IN is
     /// not drained concurrently.
-    fn spi_transfer_raw(&mut self, tx: &[u8]) -> Result<Vec<u8>> {
+    fn spi_transfer_with_leading_uio(
+        &mut self,
+        mut leading_uio: Option<[u8; PACKET_LEN]>,
+        tx: &[u8],
+    ) -> Result<Vec<u8>> {
         if tx.is_empty() {
+            if let Some(frame) = leading_uio {
+                self.bulk_write(&frame)?;
+            }
             return Ok(Vec::new());
         }
         let mut rx = Vec::with_capacity(tx.len());
@@ -343,17 +405,11 @@ impl Ch341a {
         let mps = self.ep_in.max_packet_size().max(PACKET_LEN);
 
         for batch in tx.chunks(batch_limit) {
-            if batch.len() <= SPI_MAX_CHUNK {
-                // Fast path for tiny single-packet commands (1..=31 bytes).
-                let pkt = encode_spi_packet(batch);
-                self.bulk_write(&pkt)?;
-                let raw = self.bulk_read(batch.len())?;
-                rx.extend(raw.into_iter().map(u8::reverse_bits));
-                continue;
-            }
-
             let expected_lens: Vec<usize> = batch.chunks(SPI_MAX_CHUNK).map(<[u8]>::len).collect();
-            let out_buf = encode_spi_batch(batch);
+            let out_buf = match leading_uio.take() {
+                Some(frame) => encode_uio_and_spi(frame, batch),
+                None => encode_spi_batch(batch),
+            };
             let out_len = out_buf.len();
 
             // Queue IN URBs first so the host controller drains the CH341A IN FIFO continuously.
@@ -416,19 +472,42 @@ impl Ch341a {
         Ok(rx)
     }
 
+    fn spi_transfer_raw(&mut self, tx: &[u8]) -> Result<Vec<u8>> {
+        self.spi_transfer_with_leading_uio(None, tx)
+    }
+
     /// Send an SPI command header followed by reading `read_len` bytes in one CS cycle.
+    /// Small commands (`cmd.len() + read_len <= 31`, such as RDSR `0x05` or RDID `0x9F`)
+    /// execute CS-low + command + read in a single combined bulk OUT + single IN.
     pub fn spi_cmd_read(&mut self, cmd: &[u8], read_len: usize) -> Result<Vec<u8>> {
-        self.bulk_write(&uio_cs_packet(true))?;
+        if cmd.len() + read_len <= SPI_MAX_CHUNK {
+            let mut tx = Vec::with_capacity(cmd.len() + read_len);
+            tx.extend_from_slice(cmd);
+            tx.resize(cmd.len() + read_len, 0xff);
+            let rx = self.spi_transfer(&tx)?;
+            return Ok(rx[cmd.len()..].to_vec());
+        }
+
         let res = (|| -> Result<Vec<u8>> {
-            let _ = self.spi_transfer_raw(cmd)?;
-            let mut out = Vec::with_capacity(read_len);
             let batch_size = SPI_BATCH_PACKETS * SPI_MAX_CHUNK;
-            let dummy = vec![0xffu8; read_len.min(batch_size)];
-            let mut rem = read_len;
-            while rem > 0 {
-                let n = rem.min(dummy.len());
-                out.extend(self.spi_transfer_raw(&dummy[..n])?);
-                rem -= n;
+            let first_read = read_len.min(batch_size.saturating_sub(cmd.len()));
+            let mut first_tx = Vec::with_capacity(cmd.len() + first_read);
+            first_tx.extend_from_slice(cmd);
+            first_tx.resize(cmd.len() + first_read, 0xff);
+
+            let first_rx =
+                self.spi_transfer_with_leading_uio(Some(uio_cs_low_frame()), &first_tx)?;
+            let mut out = Vec::with_capacity(read_len);
+            out.extend_from_slice(&first_rx[cmd.len()..]);
+
+            let mut rem = read_len - first_read;
+            if rem > 0 {
+                let dummy = vec![0xffu8; rem.min(batch_size)];
+                while rem > 0 {
+                    let n = rem.min(dummy.len());
+                    out.extend(self.spi_transfer_raw(&dummy[..n])?);
+                    rem -= n;
+                }
             }
             Ok(out)
         })();
@@ -436,18 +515,14 @@ impl Ch341a {
         res
     }
 
-    /// Send an SPI command header followed by `payload` bytes in one CS cycle.
+    /// Send an SPI command header followed by `payload` bytes in one CS cycle
+    /// (CS-low + command + payload concatenated into a single batched bulk OUT).
     pub fn spi_cmd_write(&mut self, cmd: &[u8], payload: &[u8]) -> Result<()> {
-        self.bulk_write(&uio_cs_packet(true))?;
-        let res = (|| -> Result<()> {
-            let _ = self.spi_transfer_raw(cmd)?;
-            if !payload.is_empty() {
-                let _ = self.spi_transfer_raw(payload)?;
-            }
-            Ok(())
-        })();
-        let _ = self.bulk_write(&uio_cs_packet(false));
-        res
+        let mut tx = Vec::with_capacity(cmd.len() + payload.len());
+        tx.extend_from_slice(cmd);
+        tx.extend_from_slice(payload);
+        let _ = self.spi_transfer(&tx)?;
+        Ok(())
     }
 
     /// Read SPI 25-series JEDEC ID (`0x9F`).
@@ -474,8 +549,9 @@ impl Ch341a {
 
     /// Clear only block-protection bits (`SR_BP_MASK` = bits 2..=5) when set, preserving
     /// bit 6 (Macronix non-volatile QE) and bit 7 (SRWD/SRP0). Skips WRSR completely when
-    /// no BP bits are set. Returns `Ok(true)` if SR was updated.
-    pub fn spi25_unlock_bp(&mut self, cancel: &AtomicBool) -> Result<bool> {
+    /// no BP bits are set. Sends EWSR (`0x50`) only when `use_ewsr` is true (SST 0xBF parts)
+    /// so Winbond/GigaDevice chips perform a non-volatile WRSR instead of volatile-only.
+    pub fn spi25_unlock_bp(&mut self, use_ewsr: bool, cancel: &AtomicBool) -> Result<bool> {
         let sr = self.spi25_read_sr()?;
         if sr == 0xff {
             return Err(Error::Device(
@@ -485,9 +561,12 @@ impl Ch341a {
         let Some(new_sr) = compute_unprotected_sr(sr) else {
             return Ok(false);
         };
-        self.spi25_wren()?;
-        // Legacy SST25VF parts require EWSR (0x50) before WRSR (0x01); harmless on others.
-        let _ = self.spi_transfer(&[0x50])?;
+        if use_ewsr {
+            // SST25VF parts require EWSR (0x50) before WRSR (0x01).
+            let _ = self.spi_transfer(&[0x50])?;
+        } else {
+            self.spi25_wren()?;
+        }
         let _ = self.spi_transfer(&[0x01, new_sr])?;
         self.spi25_wait_ready(cancel, 1, SPI_PROG_TIMEOUT)?;
         Ok(true)
@@ -538,9 +617,14 @@ impl Ch341a {
         }
     }
 
-    pub fn spi25_erase(&mut self, unprotect_before: bool, cancel: &AtomicBool) -> Result<()> {
+    pub fn spi25_erase(
+        &mut self,
+        chip: &SerialChip,
+        unprotect_before: bool,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         if unprotect_before {
-            let _ = self.spi25_unlock_bp(cancel)?;
+            let _ = self.spi25_unlock_bp(needs_ewsr(chip.chip_id, chip.write_mode), cancel)?;
         }
         self.spi25_wren()?;
         // Match AsProgrammer (`spi25.pas::UsbAsp25_ChipErase`): issue 0x62 (legacy Atmel),
@@ -591,6 +675,7 @@ impl Ch341a {
         chip: &SerialChip,
         data: &[u8],
         unprotect_before: bool,
+        skip_blank_pages: bool,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
@@ -601,7 +686,7 @@ impl Ch341a {
         buf.resize(total, 0xff);
 
         if unprotect_before {
-            let _ = self.spi25_unlock_bp(cancel)?;
+            let _ = self.spi25_unlock_bp(needs_ewsr(chip.chip_id, chip.write_mode), cancel)?;
         }
 
         match chip.write_mode {
@@ -611,8 +696,9 @@ impl Ch341a {
                     check_cancel(cancel)?;
                     let end = (offset + page).min(total);
                     let slice = &buf[offset..end];
-                    // Skip all-0xFF pages after erase for speed.
-                    if slice.iter().any(|&b| b != 0xff) {
+                    // Only skip all-0xFF pages when the chip was erased in this operation;
+                    // otherwise old non-0xFF bytes would remain behind.
+                    if !skip_blank_pages || slice.iter().any(|&b| b != 0xff) {
                         self.spi25_wren()?;
                         let addr = offset as u32;
                         let cmd = if use_4b {
@@ -635,11 +721,16 @@ impl Ch341a {
             }
             SpiWriteMode::SstWord => {
                 // SST25VF AAI Word Program (`0xAD`), matching AsProgrammer `main.pas`:
-                // WREN + [0xAD, addr, d0, d1] for first word, [0xAD, d0, d1] for remaining
-                // words, WRDI (0x04) on exit; odd trailing byte falls back to Byte Program (0x02).
+                // WREN + [0xAD, addr, d0, d1] for first word, then [CS high + 20µs HW delay
+                // + CS low] concatenated with [0xAD, d0, d1] in one bulk OUT per word
+                // (SST Tbp max is 10 µs, well under the 20 µs CH341A hardware delay and 1 ms USB frame).
+                // Poll SR every 64 words to detect missing clips/faults early; WRDI (0x04) on exit.
+                const SR_POLL_INTERVAL_WORDS: usize = 64;
                 let mut in_aai = false;
+                let mut cs_low = false;
                 let res = (|| -> Result<()> {
                     let mut offset = 0usize;
+                    let mut words_since_poll = 0usize;
                     while offset < total {
                         check_cancel(cancel)?;
                         if total - offset >= 2 {
@@ -648,15 +739,33 @@ impl Ch341a {
                             if !in_aai {
                                 self.spi25_wren()?;
                                 let pkt = sst_aai_word_init(offset as u32, d0, d1);
-                                let _ = self.spi_transfer(&pkt)?;
+                                let _ = self
+                                    .spi_transfer_with_leading_uio(Some(uio_cs_low_frame()), &pkt)?;
                                 in_aai = true;
+                                cs_low = true;
                             } else {
                                 let pkt = sst_aai_word_cont(d0, d1);
-                                let _ = self.spi_transfer(&pkt)?;
+                                let leading = if cs_low {
+                                    uio_cs_pulse_delay_frame(20)
+                                } else {
+                                    uio_cs_low_frame()
+                                };
+                                let _ = self.spi_transfer_with_leading_uio(Some(leading), &pkt)?;
+                                cs_low = true;
                             }
-                            self.spi25_wait_ready(cancel, 0, SPI_PROG_TIMEOUT)?;
                             offset += 2;
+                            words_since_poll += 1;
+                            if words_since_poll >= SR_POLL_INTERVAL_WORDS || offset + 2 > total {
+                                self.bulk_write(&uio_cs_packet(false))?;
+                                cs_low = false;
+                                self.spi25_wait_ready(cancel, 0, SPI_PROG_TIMEOUT)?;
+                                words_since_poll = 0;
+                            }
                         } else {
+                            if cs_low {
+                                self.bulk_write(&uio_cs_packet(false))?;
+                                cs_low = false;
+                            }
                             if in_aai {
                                 self.spi25_wrdi()?;
                                 in_aai = false;
@@ -674,35 +783,57 @@ impl Ch341a {
                     }
                     Ok(())
                 })();
+                if cs_low {
+                    let _ = self.bulk_write(&uio_cs_packet(false));
+                }
                 if in_aai {
                     let _ = self.spi25_wrdi();
                 }
                 res?;
             }
             SpiWriteMode::SstByte => {
-                // SST25VF AAI Byte Program (`0xAF`), matching AsProgrammer `main.pas`:
-                // WREN + [0xAF, addr, b0] for first byte, [0xAF, bi] for subsequent bytes,
-                // WRDI (0x04) on exit.
+                // SST25VF AAI Byte Program (`0xAF`) with concatenated CS-pulse+20µs hardware
+                // delay and periodic SR polling (every 64 bytes + end) before WRDI (0x04).
+                const SR_POLL_INTERVAL_BYTES: usize = 64;
                 let mut in_aai = false;
+                let mut cs_low = false;
                 let res = (|| -> Result<()> {
+                    let mut bytes_since_poll = 0usize;
                     for (offset, &byte) in buf.iter().enumerate() {
                         check_cancel(cancel)?;
                         if !in_aai {
                             self.spi25_wren()?;
                             let pkt = sst_aai_byte_init(offset as u32, byte);
-                            let _ = self.spi_transfer(&pkt)?;
+                            let _ =
+                                self.spi_transfer_with_leading_uio(Some(uio_cs_low_frame()), &pkt)?;
                             in_aai = true;
+                            cs_low = true;
                         } else {
                             let pkt = sst_aai_byte_cont(byte);
-                            let _ = self.spi_transfer(&pkt)?;
+                            let leading = if cs_low {
+                                uio_cs_pulse_delay_frame(20)
+                            } else {
+                                uio_cs_low_frame()
+                            };
+                            let _ = self.spi_transfer_with_leading_uio(Some(leading), &pkt)?;
+                            cs_low = true;
                         }
-                        self.spi25_wait_ready(cancel, 0, SPI_PROG_TIMEOUT)?;
+                        bytes_since_poll += 1;
+                        if bytes_since_poll >= SR_POLL_INTERVAL_BYTES || offset + 1 >= total {
+                            self.bulk_write(&uio_cs_packet(false))?;
+                            cs_low = false;
+                            self.spi25_wait_ready(cancel, 0, SPI_PROG_TIMEOUT)?;
+                            bytes_since_poll = 0;
+                        }
                         if (offset + 1).is_multiple_of(64) || offset + 1 >= total {
                             progress(offset + 1, total);
                         }
                     }
                     Ok(())
                 })();
+                if cs_low {
+                    let _ = self.bulk_write(&uio_cs_packet(false));
+                }
                 if in_aai {
                     let _ = self.spi25_wrdi();
                 }
@@ -833,19 +964,27 @@ impl Ch341a {
         }
     }
 
-    /// Dispatch a high-level serial chip write with configurable BP unprotect.
+    /// Dispatch a high-level serial chip write with configurable BP unprotect and blank-page skip.
     pub fn write_chip_with_options(
         &mut self,
         chip: &SerialChip,
         data: &[u8],
         unprotect_before: bool,
+        skip_blank_pages: bool,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
         match chip.bus {
             SerialBus::Spi25 => {
                 self.spi_init()?;
-                let r = self.spi25_write(chip, data, unprotect_before, cancel, progress);
+                let r = self.spi25_write(
+                    chip,
+                    data,
+                    unprotect_before,
+                    skip_blank_pages,
+                    cancel,
+                    progress,
+                );
                 let _ = self.deinit_pins();
                 r
             }
@@ -857,7 +996,7 @@ impl Ch341a {
         }
     }
 
-    /// Dispatch a high-level serial chip write (safe BP-only unprotect enabled).
+    /// Dispatch a high-level serial chip write (safe BP-only unprotect enabled, writes all pages).
     pub fn write_chip(
         &mut self,
         chip: &SerialChip,
@@ -865,7 +1004,7 @@ impl Ch341a {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
-        self.write_chip_with_options(chip, data, true, cancel, progress)
+        self.write_chip_with_options(chip, data, true, false, cancel, progress)
     }
 
     /// Dispatch a high-level serial chip erase with configurable BP unprotect.
@@ -878,7 +1017,7 @@ impl Ch341a {
         match chip.bus {
             SerialBus::Spi25 => {
                 self.spi_init()?;
-                let r = self.spi25_erase(unprotect_before, cancel);
+                let r = self.spi25_erase(chip, unprotect_before, cancel);
                 let _ = self.deinit_pins();
                 r
             }
@@ -936,6 +1075,29 @@ mod tests {
         assert_eq!(uio_cs_packet(true), [0xab, 0x80, 0x69, 0x20]);
         assert_eq!(uio_cs_packet(false), [0xab, 0x81, 0x69, 0x20]);
         assert_eq!(uio_tristate_packet(), [0xab, 0x40, 0x80, 0x20]);
+
+        // Combined UIO+SPI puts SPI on the 32-byte boundary
+        let combined = encode_uio_and_spi(uio_cs_low_frame(), &[0x05, 0xff]);
+        assert_eq!(combined.len(), 32 + 3);
+        assert_eq!(combined[0], CMD_UIO_STREAM);
+        assert_eq!(combined[31], UIO_STM_END);
+        assert_eq!(combined[32], CMD_SPI_STREAM);
+        assert_eq!(decode_spi_bytes(&combined[33..]), [0x05, 0xff]);
+
+        // CS-high + 20 µs hardware delay + CS-low frame
+        let pulse = uio_cs_pulse_delay_frame(20);
+        assert_eq!(&pulse[..6], &[0xab, 0x81, 0x69, 0xd4, 0x80, 0x20]);
+        assert_eq!(pulse[31], UIO_STM_END);
+    }
+
+    #[test]
+    fn ewsr_only_for_sst_parts() {
+        assert!(needs_ewsr(0xbf258e, SpiWriteMode::Page));
+        assert!(needs_ewsr(0xbf41, SpiWriteMode::Page));
+        assert!(needs_ewsr(0x000000, SpiWriteMode::SstWord));
+        assert!(!needs_ewsr(0xef4017, SpiWriteMode::Page)); // Winbond W25Q64
+        assert!(!needs_ewsr(0xc84017, SpiWriteMode::Page)); // GigaDevice GD25Q64
+        assert!(!needs_ewsr(0xc22017, SpiWriteMode::Page)); // Macronix MX25L64
     }
 
     #[test]

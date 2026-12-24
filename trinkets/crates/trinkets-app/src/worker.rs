@@ -2,7 +2,7 @@
 //! Background USB/programmer worker thread so the UI never blocks during I/O.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
@@ -11,7 +11,10 @@ use std::thread;
 use trinkets_core::{
     ChipEntry, DetectedProgrammer, Error, ProgrammerKind,
     diff::{DiffSummary, compute_diff},
-    programmer::{BlankCheckResult, ChipIdResult, connect_for_chip, detect_programmers},
+    programmer::{
+        BlankCheckResult, ChipIdResult, WriteOptions, WritePhase, connect_for_chip,
+        detect_programmers,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +75,15 @@ pub enum WorkerCmd {
     Write {
         chip: ChipEntry,
         data: Vec<u8>,
-        erase_first: bool,
-        unprotect_before: bool,
-        verify_after: bool,
+        options: WriteOptions,
         skip_id_check: bool,
         preferred: Option<ProgrammerKind>,
     },
+}
+
+struct QueuedCmd {
+    cmd: WorkerCmd,
+    cancel: Arc<AtomicBool>,
 }
 
 pub enum WorkerEvent {
@@ -109,9 +115,12 @@ pub enum WorkerEvent {
 }
 
 pub struct HardwareWorker {
-    tx: Sender<WorkerCmd>,
+    tx: Sender<QueuedCmd>,
     rx: Receiver<WorkerEvent>,
-    cancel: Arc<AtomicBool>,
+    /// Cancel token for the most recently dispatched command. Each `send()` allocates
+    /// a fresh token and attaches it to the queued command, so an early `cancel()` click
+    /// before the worker thread wakes up can never be cleared or lost.
+    active_cancel: Mutex<Arc<AtomicBool>>,
 }
 
 /// Verify chip ID before destructive operations (Erase / Write) unless skipped.
@@ -137,10 +146,8 @@ fn check_chip_id_before_destructive(
 
 impl HardwareWorker {
     pub fn spawn(ctx: egui::Context) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
 
         thread::spawn(move || {
             let emit = |evt: WorkerEvent| {
@@ -148,14 +155,20 @@ impl HardwareWorker {
                 ctx.request_repaint();
             };
 
-            while let Ok(cmd) = cmd_rx.recv() {
-                cancel_worker.store(false, Ordering::Relaxed);
+            while let Ok(QueuedCmd { cmd, cancel }) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::ScanProgrammers => {
                         let res = detect_programmers().map_err(|e| e.to_string());
                         emit(WorkerEvent::ScanResult(res));
                     }
                     WorkerCmd::ReadId { chip, preferred } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Read ID".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Reading chip ID for {}...", chip.name()),
@@ -187,13 +200,20 @@ impl HardwareWorker {
                         target,
                         preferred,
                     } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Read".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         let label = format!("Reading {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("{label} ({} bytes)...", chip.capacity_bytes()),
                         });
                         let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
-                            p.read(&chip, &cancel_worker, &mut |done, total| {
+                            p.read(&chip, &cancel, &mut |done, total| {
                                 emit(WorkerEvent::Progress {
                                     label: label.clone(),
                                     done,
@@ -224,13 +244,20 @@ impl HardwareWorker {
                         }
                     }
                     WorkerCmd::BlankCheck { chip, preferred } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Blank Check".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         let label = format!("Blank check {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Running blank check on {}...", chip.name()),
                         });
                         let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
-                            p.blank_check(&chip, &cancel_worker, &mut |done, total| {
+                            p.blank_check(&chip, &cancel, &mut |done, total| {
                                 emit(WorkerEvent::Progress {
                                     label: label.clone(),
                                     done,
@@ -264,6 +291,13 @@ impl HardwareWorker {
                         skip_id_check,
                         preferred,
                     } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Erase".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         emit(WorkerEvent::Log {
                             level: LogLevel::Warn,
                             text: format!("Erasing {}...", chip.name()),
@@ -275,7 +309,7 @@ impl HardwareWorker {
                         });
                         let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
                             check_chip_id_before_destructive(&mut *p, &chip, skip_id_check, &emit)?;
-                            p.erase(&chip, &cancel_worker)
+                            p.erase(&chip, &cancel)
                         });
                         emit(WorkerEvent::Done {
                             label: "Erase".into(),
@@ -289,13 +323,20 @@ impl HardwareWorker {
                         expected,
                         preferred,
                     } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Verify".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         let label = format!("Verifying {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Verifying {} against buffer...", chip.name()),
                         });
                         let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
-                            p.read(&chip, &cancel_worker, &mut |done, total| {
+                            p.read(&chip, &cancel, &mut |done, total| {
                                 emit(WorkerEvent::Progress {
                                     label: label.clone(),
                                     done,
@@ -332,12 +373,17 @@ impl HardwareWorker {
                     WorkerCmd::Write {
                         chip,
                         data,
-                        erase_first,
-                        unprotect_before,
-                        verify_after,
+                        options,
                         skip_id_check,
                         preferred,
                     } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            emit(WorkerEvent::Done {
+                                label: "Write".into(),
+                                outcome: DoneOutcome::Cancelled,
+                            });
+                            continue;
+                        }
                         let cap = chip.capacity_bytes();
                         if data.len() > cap {
                             emit(WorkerEvent::Done {
@@ -352,59 +398,52 @@ impl HardwareWorker {
                         }
                         let mut padded = data;
                         padded.resize(cap, chip.blank_value());
-                        let label = format!("Writing {}", chip.name());
+                        let wlabel = format!("Writing {}", chip.name());
+                        let vlabel = format!("Verifying {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Warn,
                             text: format!(
-                                "Programming {} ({} bytes, erase={erase_first}, unprotect={unprotect_before}, verify={verify_after})...",
+                                "Programming {} ({} bytes, erase={}, unprotect={}, verify={}, protect={})...",
                                 chip.name(),
-                                cap
+                                cap,
+                                options.erase_first,
+                                options.unprotect_before,
+                                options.verify_after,
+                                options.protect_after
                             ),
                         });
                         let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
                             check_chip_id_before_destructive(&mut *p, &chip, skip_id_check, &emit)?;
-                            p.write(
+                            let outcome = p.write_with_options(
                                 &chip,
                                 &padded,
-                                erase_first,
-                                unprotect_before,
-                                &cancel_worker,
-                                &mut |done, total| {
-                                    emit(WorkerEvent::Progress {
-                                        label: label.clone(),
-                                        done,
-                                        total,
-                                    });
+                                options,
+                                &cancel,
+                                &mut |phase, done, total| {
+                                    let label = match phase {
+                                        WritePhase::Write => wlabel.clone(),
+                                        WritePhase::Verify => vlabel.clone(),
+                                    };
+                                    emit(WorkerEvent::Progress { label, done, total });
                                 },
                             )?;
-                            if verify_after {
-                                let vlabel = format!("Verifying {}", chip.name());
-                                let back = p.read(&chip, &cancel_worker, &mut |done, total| {
-                                    emit(WorkerEvent::Progress {
-                                        label: vlabel.clone(),
-                                        done,
-                                        total,
-                                    });
-                                })?;
-                                let diff = compute_diff(&padded, &back);
-                                if !diff.is_identical() {
-                                    emit(WorkerEvent::VerifyComplete {
-                                        summary: diff.clone(),
-                                        readback: back,
-                                    });
-                                    return Err(Error::Device(format!(
-                                        "post-write verify failed: {} differing bytes (first at 0x{:06x})",
-                                        diff.diff_bytes,
-                                        diff.ranges.first().map(|r| r.start).unwrap_or(0)
-                                    )));
-                                }
+                            if let Some((diff, readback)) = outcome.verify_mismatch {
+                                let diff_bytes = diff.diff_bytes;
+                                let first_off = diff.ranges.first().map(|r| r.start).unwrap_or(0);
+                                emit(WorkerEvent::VerifyComplete {
+                                    summary: diff,
+                                    readback,
+                                });
+                                return Err(Error::Device(format!(
+                                    "post-write verify failed: {diff_bytes} differing bytes (first at 0x{first_off:06x})"
+                                )));
                             }
                             Ok(())
                         });
                         emit(WorkerEvent::Done {
                             label: "Write".into(),
                             outcome: DoneOutcome::from_result(res, |()| {
-                                if verify_after {
+                                if options.verify_after {
                                     format!("Programmed and verified {} ({cap} bytes)", chip.name())
                                 } else {
                                     format!("Programmed {} ({cap} bytes)", chip.name())
@@ -419,19 +458,68 @@ impl HardwareWorker {
         Self {
             tx: cmd_tx,
             rx: evt_rx,
-            cancel,
+            active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
         }
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
-        let _ = self.tx.send(cmd);
+        let token = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = Arc::clone(&token);
+        }
+        let _ = self.tx.send(QueuedCmd { cmd, cancel: token });
     }
 
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(guard) = self.active_cancel.lock() {
+            guard.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.rx.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_command_cancel_token_is_not_lost_when_cancelled_before_dequeue() {
+        let (tx, rx) = mpsc::channel::<QueuedCmd>();
+        let active = Mutex::new(Arc::new(AtomicBool::new(false)));
+
+        // Simulate UI sending a command and clicking Cancel before the worker dequeues it.
+        let tok1 = Arc::new(AtomicBool::new(false));
+        *active.lock().unwrap() = Arc::clone(&tok1);
+        tx.send(QueuedCmd {
+            cmd: WorkerCmd::ScanProgrammers,
+            cancel: tok1,
+        })
+        .unwrap();
+
+        // User clicks Cancel while command 1 is still sitting in the channel.
+        active.lock().unwrap().store(true, Ordering::Relaxed);
+
+        // Next command gets a fresh uncancelled token.
+        let tok2 = Arc::new(AtomicBool::new(false));
+        *active.lock().unwrap() = Arc::clone(&tok2);
+        tx.send(QueuedCmd {
+            cmd: WorkerCmd::ScanProgrammers,
+            cancel: tok2,
+        })
+        .unwrap();
+
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        assert!(
+            first.cancel.load(Ordering::Relaxed),
+            "early cancel on queued command 1 must be preserved"
+        );
+        assert!(
+            !second.cancel.load(Ordering::Relaxed),
+            "subsequent command 2 must start with a clean cancel token"
+        );
     }
 }
