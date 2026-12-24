@@ -12,7 +12,7 @@ use crate::{
     diff::{DiffSummary, compute_diff},
     xgecu::{
         self, Link, Model,
-        t48::{Phase as T48Phase, T48},
+        t48::{Phase as T48Phase, T48, Verify as T48Verify},
     },
 };
 
@@ -179,6 +179,18 @@ pub trait Programmer {
     ) -> Result<WriteOutcome>;
 }
 
+/// Explain why a recognised device could not be opened: a missing WinUSB
+/// binding (fixable from Drivers → Install) or another error (busy, permissions).
+fn open_failure_hint(d: &nusb::DeviceInfo, err: &str) -> String {
+    match crate::driver::binding(d) {
+        crate::driver::Binding::NeedsDriver(current) => format!(
+            "needs the WinUSB driver (currently {}): Drivers → Install WinUSB driver",
+            current.as_deref().unwrap_or("none")
+        ),
+        crate::driver::Binding::Ready => format!("detected on USB (open failed: {err})"),
+    }
+}
+
 /// Scan USB buses and report all recognized hardware programmers.
 pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
     let mut found = Vec::new();
@@ -226,7 +238,7 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                             pid,
                             firmware: "unavailable".into(),
                             serial: String::new(),
-                            details: format!("detected on USB (open failed: {e})"),
+                            details: open_failure_hint(&d, &e.to_string()),
                             driver_ready: false,
                         });
                     }
@@ -258,7 +270,7 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                 let (details, driver_ready) = match Ch341a::open(&d) {
                     Ok(c) => (format!("IC rev 0x{:02x}, SPI/I2C mode", c.ic_version), true),
                     Err(e) => (
-                        format!("detected on USB (WinUSB/permission error: {e})"),
+                        open_failure_hint(&d, &e.to_string()),
                         false,
                     ),
                 };
@@ -377,13 +389,22 @@ impl Programmer for T48Programmer {
         if opts.verify_after {
             // Single-session minipro order: erase -> restart -> unprotect -> write ->
             // restart -> verify -> protect (so PROTECT_ON never runs before verify).
-            session.program_verified(data, opts.erase_first, cancel, |ph, d, t| {
+            let verdict = session.program_verified(data, opts.erase_first, cancel, |ph, d, t| {
                 let phase = match ph {
                     T48Phase::Write => WritePhase::Write,
                     T48Phase::Verify => WritePhase::Verify,
                 };
                 progress(phase, d, t);
             })?;
+            if let T48Verify::Mismatch { readback, .. } = verdict {
+                session.finish()?;
+                let mut expected = data.to_vec();
+                expected.resize(readback.len(), params.blank_value);
+                let summary = compute_diff(&expected, &readback);
+                return Ok(WriteOutcome {
+                    verify_mismatch: Some((summary, readback)),
+                });
+            }
         } else {
             session.program(data, opts.erase_first, cancel, |d, t| {
                 progress(WritePhase::Write, d, t);

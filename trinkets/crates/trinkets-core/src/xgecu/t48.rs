@@ -153,7 +153,9 @@ fn code_address(chip: &ChipParams, byte_offset: usize, dir: Dir) -> u32 {
     if chip.word_addressed() && !nand_read { a >> 1 } else { a }
 }
 
-/// First differing offset: (offset, expected, actual).
+/// First differing offset within the common prefix: (offset, expected, actual).
+/// Only `min(expected.len(), actual.len())` bytes are compared; callers that
+/// care about length differences must check (or pad) the lengths first.
 pub fn first_mismatch(expected: &[u8], actual: &[u8]) -> Option<(usize, u8, u8)> {
     expected
         .iter()
@@ -376,6 +378,19 @@ impl T48 {
     }
 }
 
+/// Result of the read-back in `Session::program_verified`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verify {
+    Match,
+    /// First difference (offset, file byte, chip byte) plus the whole read-back.
+    Mismatch {
+        offset: usize,
+        expected: u8,
+        actual: u8,
+        readback: Vec<u8>,
+    },
+}
+
 /// Progress phase reported by `Session::program_verified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -454,14 +469,16 @@ impl Session<'_> {
 
     /// Full minipro `action_write`: erase → restart → unprotect → write →
     /// restart → read back and compare → protect. `data` is padded with the
-    /// blank value to the chip size for the comparison.
+    /// blank value to the chip size for the comparison. On a mismatch the
+    /// read-back image is returned (for side-by-side inspection) and, as in
+    /// minipro, protection is not applied.
     pub fn program_verified(
         &mut self,
         data: &[u8],
         erase_first: bool,
         cancel: &AtomicBool,
         mut progress: impl FnMut(Phase, usize, usize),
-    ) -> Result<()> {
+    ) -> Result<Verify> {
         self.write_phase(data, erase_first, cancel, |d, t| progress(Phase::Write, d, t))?;
         self.restart()?;
         let back = self
@@ -469,12 +486,16 @@ impl Session<'_> {
             .read_code(self.chip, cancel, |d, t| progress(Phase::Verify, d, t))?;
         let mut img = data.to_vec();
         img.resize(back.len(), self.chip.blank_value);
-        if let Some((a, x, y)) = first_mismatch(&img, &back) {
-            return Err(Error::Device(format!(
-                "verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}"
-            )));
+        if let Some((offset, expected, actual)) = first_mismatch(&img, &back) {
+            return Ok(Verify::Mismatch {
+                offset,
+                expected,
+                actual,
+                readback: back,
+            });
         }
-        self.protect_phase()
+        self.protect_phase()?;
+        Ok(Verify::Match)
     }
 
     /// End the transaction and report whether END_TRANS succeeded.

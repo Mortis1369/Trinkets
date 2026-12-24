@@ -69,8 +69,11 @@ pub struct SystemInfo {
     pub mfg_date: String,
     pub device_code: String,
     pub serial: String,
-    /// USB supply voltage, volts (T48/T56 only).
+    /// USB supply voltage, volts (T48/T56/T76; 0 on TL866II+).
     pub vusb: f32,
+    /// External power supply present (byte 0x3e; T56/T76 only, `None` when
+    /// the model has no such byte or the reply is too short).
+    pub ext_power: Option<bool>,
     /// 0 = full speed (12 Mbit/s), 1 = high speed (480 Mbit/s).
     pub usb_speed: u8,
 }
@@ -130,6 +133,10 @@ impl SystemInfo {
             serial,
             vusb,
             usb_speed,
+            ext_power: match model {
+                Model::T56 | Model::T76 if m.len() > 0x3e => Some(m[0x3e] != 0),
+                _ => None,
+            },
         })
     }
 }
@@ -274,6 +281,8 @@ mod tests {
         let si = SystemInfo::parse(&m).unwrap();
         assert_eq!(si.model, Model::T76);
         assert!((si.vusb - 5.0).abs() < 1e-6);
+        assert_eq!(si.ext_power, Some(false));
+        assert_eq!(SystemInfo::parse(&m[..61]).unwrap().ext_power, None);
         assert!(SystemInfo::parse(&m[..20]).is_err());
         assert!(SystemInfo::parse(&m[..60]).is_err()); // USB speed at 0x3c missing
         assert!(SystemInfo::parse(&m[..61]).is_ok());

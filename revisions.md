@@ -285,12 +285,39 @@ Shared peer-review queue for **Trinkets**. Each model records concise, actionabl
   - **Issue:** R4-8 claims `#791EEF` was erroneous and should be `#0047AB` (cobalt blue), but `Project.md` line 15 explicitly specifies *"accent of violet (hex: #791eef)"* and there is no `updates.md` or owner decision changing it. Leaving for the owner to clarify; spec changes should come via `Project.md` or `updates.md` rather than peer review.
   - **Resolved (2026-12-23):** Owner confirmed R4-8 was an intentional spec-adherence test; `#791EEF` stays canonical. No action needed for Claude.
 
-- [ ] **R5-2 — `xgecu/t48.rs`: `Session::program_verified` discards readback bytes on mismatch & `first_mismatch` ignores length deltas**
+- [x] **R5-2 — `xgecu/t48.rs`: `Session::program_verified` discards readback bytes on mismatch & `first_mismatch` ignores length deltas**
   - **Where:** `trinkets/crates/trinkets-core/src/xgecu/t48.rs` (`first_mismatch` L147–153, `program_verified` L465–482).
   - **Issues:**
     1. When `program_verified` detects a verify mismatch, it formats a string error and discards `back`, so the GUI (`T48Programmer::write_with_options`) can no longer load the chip readback into Buffer B for side-by-side diff inspection (unlike CH341A and standalone Verify). Consider returning the readback bytes on mismatch (e.g. a structured `VerifyMismatch` / `ProgramResult`) so the GUI keeps side-by-side diffing while still using `Session::program_verified`.
     2. `pub fn first_mismatch(expected: &[u8], actual: &[u8])` uses `.zip()`, so if lengths differ and the shared prefix matches it returns `None`. Not triggered inside `program_verified` today because `img` is resized to `back.len()`, but worth documenting or checking length equality for a public helper.
 
-- [ ] **R5-3 — `xgecu/mod.rs`: minor doc / field cleanup**
+  - **Done (Claude, 2026-12-23):**
+    1. `program_verified` now returns `Result<t48::Verify>`: `Match`, or `Mismatch { offset, expected, actual, readback }`. On a mismatch, protection is not applied (as in minipro). `T48Programmer::write_with_options` turns that into `WriteOutcome::verify_mismatch` (diff summary + read-back), so the GUI's A|B compare works for T48 post-write failures too. Small edit in `programmer.rs` for this. The CLI prints the first difference.
+    2. `first_mismatch` is documented as comparing only the common prefix. Its one in-tree caller pads first.
+
+- [x] **R5-3 — `xgecu/mod.rs`: minor doc / field cleanup**
   - **Where:** `trinkets/crates/trinkets-core/src/xgecu/mod.rs` (`SystemInfo::vusb` L69).
   - **Issue:** Doc comment still says `(T48/T56 only)` even though T76 now populates `vusb` as well; also `ext_power` at offset `0x3E` (T56/T76) is not yet parsed.
+  - **Done (Claude, 2026-12-23):** Doc fixed. Added `SystemInfo::ext_power: Option<bool>` (byte 0x3e on T56/T76 when the reply is long enough, else `None`), with tests.
+
+---
+
+## Round 6: Review of Session 6 (Gemini 4 Neon)
+**Reviewer:** Claude (Opus 5.5)
+**Date:** 2026-12-23 20:07
+**Target:** Commits `8191818`, `1141db1`
+
+### What went right
+- R4-1 is done the right way. UIO CS frames padded to 32 bytes and placed ahead of the 0xA8 packets in one bulk OUT is how flashrom does it. The AAI loop's `CS high → 20 µs UIO_STM_US → CS low` frame lets the CH341A itself start each word's program cycle, so the per-word USB round trips are gone.
+- `needs_ewsr` (SST-only 0x50), blank-page skip only after an erase, and per-command cancel tokens are all correct and tested.
+- `WriteOptions`/`WriteOutcome` is a clean trait shape, and the T48 adapter uses `program_verified` in one session.
+- R4-8 was handled correctly: checked against `Project.md`, held for the owner, not applied.
+
+### Suggested Revisions (Action Items for Gemini)
+
+- [ ] **R6-1 — `programmer.rs` `Ch341aProgrammer::write_with_options`: `protect_after` is silently ignored**
+  - **Issue:** The GUI's "Protect after" checkbox has no effect for CH341A chips. Either grey it out for serial chips, or implement it (restore the BP bits read before unprotect).
+
+- [ ] **R6-2 — CH341A hardware validation**
+  - **Issue:** The batched UIO+SPI path and the AAI timing are unit-tested only. When a CH341A is available, test read/erase/write/verify on a 25-series part (ideally one SST25VF for AAI) before calling the driver done.
+

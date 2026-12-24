@@ -49,6 +49,10 @@ impl DoneOutcome {
 
 pub enum WorkerCmd {
     ScanProgrammers,
+    /// Install (or with `uninstall`, remove) the Trinkets WinUSB driver.
+    Driver {
+        uninstall: bool,
+    },
     ReadId {
         chip: ChipEntry,
         preferred: Option<ProgrammerKind>,
@@ -144,6 +148,48 @@ fn check_chip_id_before_destructive(
     Ok(())
 }
 
+/// Run the elevated Windows driver helper and forward its report to the log.
+#[cfg(windows)]
+fn run_driver_action(uninstall: bool, emit: &impl Fn(WorkerEvent)) -> DoneOutcome {
+    use trinkets_core::driver::windows::{Action, run};
+    emit(WorkerEvent::Log {
+        level: LogLevel::Info,
+        text: "Requesting administrator rights (UAC prompt)...".into(),
+    });
+    match run(if uninstall { Action::Uninstall } else { Action::Install }) {
+        Ok(report) => {
+            for line in &report.lines {
+                let level = if line.starts_with("ERROR") {
+                    LogLevel::Error
+                } else if line.starts_with("warning") {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Info
+                };
+                emit(WorkerEvent::Log {
+                    level,
+                    text: line.clone(),
+                });
+            }
+            match (report.ok, uninstall) {
+                (true, false) => DoneOutcome::Ok("WinUSB driver installed".into()),
+                (true, true) => DoneOutcome::Ok("Trinkets driver packages and certificates removed".into()),
+                (false, _) => DoneOutcome::Err("driver helper reported errors (see log)".into()),
+            }
+        }
+        Err(e) => DoneOutcome::Err(e.to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+fn run_driver_action(_uninstall: bool, _emit: &impl Fn(WorkerEvent)) -> DoneOutcome {
+    DoneOutcome::Err(if cfg!(target_os = "linux") {
+        "No driver install on Linux: copy the udev rule from this dialog instead".into()
+    } else {
+        "No driver is needed on this platform".into()
+    })
+}
+
 impl HardwareWorker {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedCmd>();
@@ -160,6 +206,18 @@ impl HardwareWorker {
                     WorkerCmd::ScanProgrammers => {
                         let res = detect_programmers().map_err(|e| e.to_string());
                         emit(WorkerEvent::ScanResult(res));
+                    }
+                    WorkerCmd::Driver { uninstall } => {
+                        let label = if uninstall { "Driver removal" } else { "Driver install" };
+                        let outcome = run_driver_action(uninstall, &emit);
+                        emit(WorkerEvent::Done {
+                            label: label.into(),
+                            outcome,
+                        });
+                        // Bindings may have changed: refresh the programmer list.
+                        emit(WorkerEvent::ScanResult(
+                            detect_programmers().map_err(|e| e.to_string()),
+                        ));
                     }
                     WorkerCmd::ReadId { chip, preferred } => {
                         if cancel.load(Ordering::Relaxed) {

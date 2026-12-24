@@ -1272,13 +1272,8 @@ impl TrinketsApp {
 
         // 6. Drivers & Cross-Platform USB Setup modal
         if self.show_drivers {
-            let udev_rules = concat!(
-                "# Trinkets — XGecu & CH341A udev permissions\n",
-                "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"a466\", ATTR{idProduct}==\"0a53\", MODE=\"0666\", TAG+=\"uaccess\"\n",
-                "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"a466\", ATTR{idProduct}==\"1a86\", MODE=\"0666\", TAG+=\"uaccess\"\n",
-                "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04d8\", ATTR{idProduct}==\"e11c\", MODE=\"0666\", TAG+=\"uaccess\"\n",
-                "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1a86\", ATTR{idProduct}==\"5512\", MODE=\"0666\", TAG+=\"uaccess\"\n",
-            );
+            let udev_rules = trinkets_core::driver::udev_rules();
+            let is_busy = self.busy_label.is_some();
             egui::Window::new("Drivers & Cross-Platform USB Setup")
                 .collapsible(false)
                 .resizable(false)
@@ -1298,25 +1293,45 @@ impl TrinketsApp {
                     );
                     ui.label(
                         RichText::new(
-                            "• XGecu T48/T56/TL866II+ (VID A466 / PID 0A53): uses stock WinUSB.",
+                            "Trinkets drives every programmer through Microsoft's built-in WinUSB driver. \
+                             Install binds XGecu (A466:0A53, A466:1A86) and CH341A/B (1A86:5512) to WinUSB \
+                             after one administrator prompt. Programmers already on WinUSB (e.g. a T48 set \
+                             up by Xgpro) are left alone. A CH341A moved off the WCH driver stops working \
+                             with WCH-based tools until you click Remove.",
                         )
                         .small(),
                     );
-                    ui.label(
-                        RichText::new(
-                            "• CH341A/B (VID 1A86 / PID 5512): bind WinUSB (e.g. via Zadig) for direct SPI/I2C.",
-                        )
-                        .small(),
-                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                cfg!(windows) && !is_busy,
+                                egui::Button::new("Install WinUSB driver"),
+                            )
+                            .clicked()
+                        {
+                            self.busy_label = Some("Installing driver...".into());
+                            self.worker.send(WorkerCmd::Driver { uninstall: false });
+                        }
+                        if ui
+                            .add_enabled(
+                                cfg!(windows) && !is_busy,
+                                egui::Button::new("Remove Trinkets driver"),
+                            )
+                            .clicked()
+                        {
+                            self.busy_label = Some("Removing driver...".into());
+                            self.worker.send(WorkerCmd::Driver { uninstall: true });
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Linux (/etc/udev/rules.d/99-trinkets.rules):")
+                        RichText::new("Linux (/etc/udev/rules.d/60-trinkets.rules):")
                             .strong()
                             .color(theme::ACCENT_BRIGHT),
                     );
-                    ui.code(udev_rules);
+                    ui.code(udev_rules.as_str());
                     if ui.button("Copy udev rules").clicked() {
-                        ctx.copy_text(udev_rules.to_string());
+                        ctx.copy_text(udev_rules.clone());
                         self.log(LogLevel::Ok, "Copied Linux udev rules to clipboard.");
                     }
                     ui.add_space(4.0);
@@ -1432,6 +1447,10 @@ fn format_size(bytes: usize) -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    // Elevated Windows driver helper (started by "Install WinUSB driver").
+    if let Some(code) = trinkets_core::driver::elevated_entry() {
+        std::process::exit(code);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Trinkets — Universal Hardware Programmer")

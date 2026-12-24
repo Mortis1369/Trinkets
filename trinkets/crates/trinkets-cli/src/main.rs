@@ -7,21 +7,23 @@
 //!   trinkets read    <chip> <out.bin>
 //!   trinkets blank   <chip>
 //!   trinkets erase   <chip>
-//!   trinkets write   <chip> <in.bin>     (erase + write + verify)
+//!   trinkets write   <chip> <in.bin>     (erase + write + verify; see --no-erase)
 //!   trinkets verify  <chip> <in.bin>
+//!   trinkets driver  [status|install|uninstall|udev]
 //!
 //! Options (anywhere on the line):
 //!   --ovc <0-9>         VCC over-current trip level (0 = firmware default)
 //!   --spi-clock <0-3>   T48 SPI clock code: 0=4, 1=8 (default), 2=15, 3=30 MHz
 //!   --no-unprotect      don't send PROTECT_OFF before writing
 //!   --protect           send PROTECT_ON after writing (chips that support it)
+//!   --no-erase          write without erasing first (chip must already be blank)
 
 use std::{io::Write, process::ExitCode, sync::atomic::AtomicBool};
 
 use trinkets_core::{
     ChipDatabase, ChipEntry, ChipFilter, ChipParams,
     db::ChipRef,
-    xgecu::t48::{EXPECTED_FIRMWARE, Options, Phase, T48, first_mismatch},
+    xgecu::t48::{EXPECTED_FIRMWARE, Options, Phase, T48, Verify, first_mismatch},
 };
 
 /// Never set: the CLI has no cancel button (Ctrl+C ends the process).
@@ -94,12 +96,17 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, Options), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let e = |x: trinkets_core::Error| x.to_string();
-    let (args, options) = parse_options(args)?;
+    let no_erase = args.iter().any(|a| a == "--no-erase");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--no-erase").cloned().collect();
+    let (args, options) = parse_options(&args)?;
     let cmd = args.first().map(String::as_str).unwrap_or("info");
 
     if cmd == "search" {
         search(&args[1..].join(" "));
         return Ok(());
+    }
+    if cmd == "driver" {
+        return driver(args.get(1).map(String::as_str).unwrap_or("status"));
     }
     // Resolve the chip before touching the hardware.
     let c = if cmd == "info" {
@@ -180,11 +187,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 // erase → restart → unprotect → write → restart → verify → protect
                 let mut w = progress("writing");
                 let mut v = progress("verifying");
-                s.program_verified(&img, true, &NO_CANCEL, |ph, d, t| match ph {
-                    Phase::Write => w(d, t),
-                    Phase::Verify => v(d, t),
-                })
-                .map_err(e)?;
+                let verdict = s
+                    .program_verified(&img, !no_erase, &NO_CANCEL, |ph, d, t| match ph {
+                        Phase::Write => w(d, t),
+                        Phase::Verify => v(d, t),
+                    })
+                    .map_err(e)?;
+                if let Verify::Mismatch {
+                    offset,
+                    expected,
+                    actual,
+                    ..
+                } = verdict
+                {
+                    return Err(format!(
+                        "verify failed at 0x{offset:05x}: file 0x{expected:02x}, chip 0x{actual:02x}"
+                    ));
+                }
             } else {
                 let back = s.read_code(&c, &NO_CANCEL, progress("verifying")).map_err(e)?;
                 if let Some((a, x, y)) = first_mismatch(&img, &back) {
@@ -198,7 +217,58 @@ fn run(args: &[String]) -> Result<(), String> {
     s.finish().map_err(e)
 }
 
+/// `trinkets driver …`: USB driver status and provisioning.
+fn driver(sub: &str) -> Result<(), String> {
+    use trinkets_core::driver::{self, Binding, TARGETS};
+    match sub {
+        "status" => {
+            let devices: Vec<_> = trinkets_core::list_usb_devices().map_err(|e| e.to_string())?;
+            let mut any = false;
+            for d in &devices {
+                let Some(t) = driver::target_for(d.vendor_id(), d.product_id()) else { continue };
+                any = true;
+                let state = match driver::binding(d) {
+                    Binding::Ready => "ready".to_string(),
+                    Binding::NeedsDriver(Some(s)) => format!("bound to '{s}', needs WinUSB: run `trinkets driver install`"),
+                    Binding::NeedsDriver(None) => "no driver: run `trinkets driver install`".to_string(),
+                };
+                println!("{:<30} {:04x}:{:04x}  {state}", t.name, t.vid, t.pid);
+            }
+            if !any {
+                println!("no supported programmer attached");
+            }
+            println!("\nsupported: {}", TARGETS.iter().map(|t| t.name).collect::<Vec<_>>().join(", "));
+            Ok(())
+        }
+        "udev" => {
+            print!("{}", driver::udev_rules());
+            Ok(())
+        }
+        #[cfg(windows)]
+        "install" | "uninstall" => {
+            use driver::windows::{Action, run};
+            let action = if sub == "install" { Action::Install } else { Action::Uninstall };
+            eprintln!("requesting administrator rights (UAC prompt)...");
+            let r = run(action).map_err(|e| e.to_string())?;
+            for l in &r.lines {
+                println!("{l}");
+            }
+            if r.ok { Ok(()) } else { Err(format!("driver {sub} failed")) }
+        }
+        #[cfg(not(windows))]
+        "install" | "uninstall" => Err(if cfg!(target_os = "linux") {
+            "on Linux, install the udev rule: trinkets driver udev | sudo tee /etc/udev/rules.d/60-trinkets.rules && sudo udevadm control --reload-rules && sudo udevadm trigger".into()
+        } else {
+            "no driver is needed on this platform".into()
+        }),
+        other => Err(format!("unknown driver command '{other}' (status, install, uninstall, udev)")),
+    }
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = trinkets_core::driver::elevated_entry() {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

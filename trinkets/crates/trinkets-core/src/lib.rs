@@ -9,6 +9,7 @@ pub mod ch341a;
 pub mod chip;
 pub mod db;
 pub mod diff;
+pub mod driver;
 pub mod error;
 pub mod hexfile;
 pub mod programmer;
@@ -19,3 +20,9 @@ pub use db::{ChipDatabase, ChipEntry, ChipFilter};
 pub use diff::{BinaryBuffer, DiffSummary};
 pub use error::{Error, Result};
 pub use programmer::{DetectedProgrammer, Programmer, ProgrammerKind};
+
+/// Enumerate all attached USB devices (no device is opened).
+pub fn list_usb_devices() -> Result<Vec<nusb::DeviceInfo>> {
+    use nusb::MaybeFuture;
+    Ok(nusb::list_devices().wait()?.collect())
+}

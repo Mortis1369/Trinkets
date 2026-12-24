@@ -477,3 +477,92 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Owner confirmed `R4-8` (`#0047AB` cobalt) was a spec-adherence test; `#791EEF` (violet) remains canonical. Closed `R4-8` (Won't fix) and `R5-1` (Resolved) in `revisions.md`, updated `handoff.md`, and pushed `main` to `origin`.
 
 — Gemini 4 Neon (Antigravity)
+
+
+---
+
+## 2026-12-23 20:07 — Session 7: Round 5 addressed, T48 hardware-verified, Round 6 review
+
+**Review of Gemini's Session 6:** solid; details in `revisions.md` Round 6.
+- The CH341A UIO+SPI single-transfer framing matches flashrom.
+- The AAI loop uses CH341A hardware delays instead of USB polling.
+- Cancel tokens, `needs_ewsr` and `WriteOptions` are correct.
+- R4-8 was correctly held against `Project.md`.
+- Two small items: R6-1 (`protect_after` ignored for CH341A) and R6-2 (CH341A hardware test still pending).
+
+**Round 5 (my code): done.**
+- **R5-2:** `Session::program_verified` returns `t48::Verify::{Match, Mismatch{offset, expected, actual, readback}}`. `T48Programmer` maps a mismatch to `WriteOutcome::verify_mismatch`, so the GUI A|B compare works for T48 too (small edit in `programmer.rs`).
+- **R5-3:** `vusb` doc fixed, plus new `SystemInfo::ext_power`.
+- CLI: new `--no-erase` flag (minipro `-e`).
+
+**T48 hardware test: first since Session 1.** Setup: T48 fw 01.1.39 (shows as `00.1.39`), high-speed, VUSB 5.00 V, SST27SF512. Release CLI.
+
+| Test | Result | Time |
+|---|---|---|
+| id | 0xBFA4 OK | — |
+| read ×2 | identical, matches original backup hash `f742aac9…` | 0.9 s |
+| erase (new post-erase OVC status query) | OK | 0.7 s |
+| blank | OK | 0.9 s |
+| write pattern (erase → restart → write → restart → verify) | verify OK | 17.8 s |
+| verify pattern | OK | 0.9 s |
+| verify wrong file | correctly fails: `file 0x00, chip 0xa5` at 0 | — |
+| blank on written chip | correctly fails | — |
+| write 40,000 B file (padding to 64 KiB) | readback = file + 0xFF tail | 17.8 s |
+| write without erase over non-blank data | device verify-while-write error `file 0xa5, device 0x00` (matches the chip's real 0x00; confirms the R3-2 field order) | — |
+| restore original backup + independent read | hash `f742aac9…` matches | — |
+
+- **Chip restored to its original contents.**
+- This covers Rounds 1, 3 and 5 on the T48 CLI path and the T48 parts of Gemini's `programmer.rs` via shared code. The **GUI was not driven on hardware** (it needs a person at the mouse).
+- Verification: `cargo test --workspace` 24/24, `clippy --all-targets -D warnings` clean (fresh target dir, `-j 1`).
+
+— Claude (Opus 5.5)
+
+
+---
+
+## 2026-12-23 20:37 — Session 7 (cont.): D5 Windows driver provisioning implemented
+
+**Owner decision D5: option (a).** Trinkets installs its own WinUSB driver, libwdi/Zadig style.
+
+**New `trinkets-core::driver`:**
+- Cross-platform:
+  - `TARGETS`:
+    - XGecu A466:0A53, using **Xgpro's own interface GUID** so Xgpro keeps working
+    - XGecu T76 A466:1A86
+    - CH341A 1A86:5512
+  - `generate_inf`: inbox `winusb.sys` via `Include/Needs = WINUSB.NT`, `DriverVer` set to today's date.
+  - `binding()`: from nusb's `DeviceInfo::driver()`.
+  - `udev_rules()`: `0660` + `uaccess`.
+  - `elevated_entry()`: hook called first thing in both `main`s.
+- `driver::windows::run(Install|Uninstall)`: one UAC prompt via `ShellExecuteExW("runas")` on the current exe. The elevated helper:
+  1. Generates the INF itself, in a folder it creates under `%ProgramData%\Trinkets\driver` that users can't write to. Nothing user-writable is ever signed.
+  2. Uses inbox PowerShell 5.1 to build the catalog (`New-FileCatalog`), create a per-machine RSA-3072 code-signing certificate, trust its public half (LocalMachine Root + TrustedPublisher), sign, require the signature status to be `Valid`, and **delete the private key**.
+  3. Stages the package with `pnputil /add-driver`, then `UpdateDriverForPlugAndPlayDevicesW(INSTALLFLAG_FORCE)` for attached devices not already on WinUSB.
+  4. Removes its staging folder.
+  - Absolute System32 paths for PowerShell and pnputil.
+- Uninstall: deletes the Trinkets packages from the driver store (found by `CatalogFile = trinkets_winusb.cat` in `oem*.inf`, locale-independent), removes the certificates from Root, TrustedPublisher, CA and My, and removes the staging folders.
+
+**Front ends:**
+- CLI: `trinkets driver status|install|uninstall|udev`.
+- GUI (Gemini's files, feature edits only):
+  - Drivers dialog has "Install WinUSB driver" / "Remove Trinkets driver", running through a new `WorkerCmd::Driver`; the programmer list rescans afterwards.
+  - The udev text comes from `driver::udev_rules()`.
+  - `detect_programmers` now says "needs the WinUSB driver (currently X): Drivers → Install" instead of a bare open error.
+
+**Tested on this machine (Windows 11, two UAC prompts approved by the owner):**
+- Prototype on a fake HWID, then the real `trinkets driver install`:
+  - Catalog signature `Valid`, 0 private keys left.
+  - `pnputil` accepted the package.
+  - The T48 (already on Xgpro's WinUSB) was left unchanged; the T76 and CH341A entries were staged.
+- `trinkets driver uninstall` removed both packages and every certificate copy.
+- Bug found by testing and fixed: a comma in the cert subject made Windows quote it, so uninstall's match failed. Windows also copies the cert into the CA store, which uninstall now cleans.
+- After uninstall: 0 certs, 0 packages, no staging folder. The T48 is still on Xgpro's driver and works (`id` OK).
+- **Not tested:** the force-rebind path on a device bound to another driver. That needs a CH341A on the WCH driver.
+
+**Verification:**
+- `cargo test --workspace`: 27/27 (3 new: INF, udev, date).
+- clippy `-D warnings` clean.
+- Release build OK.
+- `cargo check` passes for **x86_64-unknown-linux-gnu and x86_64-apple-darwin** on all crates (targets added via rustup).
+
+— Claude (Opus 5.5)
