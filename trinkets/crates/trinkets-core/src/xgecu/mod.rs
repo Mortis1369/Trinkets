@@ -82,15 +82,31 @@ fn ascii(b: &[u8]) -> String {
 
 impl SystemInfo {
     fn parse(m: &[u8]) -> Result<Self> {
-        if m.len() < 63 {
-            return Err(Error::Short {
-                expected: 63,
-                got: m.len(),
-            });
-        }
+        let need = |n: usize| {
+            if m.len() < n {
+                Err(Error::Short {
+                    expected: n,
+                    got: m.len(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        need(7)?;
         let model = Model::from_byte(m[6]);
+        // Highest offset each model's parser reads, +1 (minipro `minipro.c`):
+        // TL866II+ hw byte 0x28; T48/T56/T76 USB speed 0x3c.
+        need(match model {
+            Model::Tl866iiPlus => 41,
+            Model::T48 | Model::T56 | Model::T76 => 61,
+            Model::Unknown(_) => 7,
+        })?;
+        let raw_v = if m.len() >= 60 {
+            u32::from_le_bytes([m[56], m[57], m[58], m[59]]) as u64
+        } else {
+            0
+        };
         let firmware = u16::from_le_bytes([m[4], m[5]]);
-        let raw_v = u32::from_le_bytes([m[56], m[57], m[58], m[59]]) as u64;
         // (mfg date, device code, serial, VUSB, USB speed, hardware version)
         let (mfg_date, device_code, serial, vusb, usb_speed, hw) = match model {
             Model::T48 | Model::T56 => {
@@ -243,7 +259,8 @@ mod tests {
         m[5] = 0x04; // major
         m[6] = 5; // TL866II+
         m[40] = 1; // hw
-        let si = SystemInfo::parse(&m).unwrap();
+        // Real TL866II+ replies are only 41 bytes (offsets 0x00..=0x28).
+        let si = SystemInfo::parse(&m[..41]).unwrap();
         assert_eq!(si.model, Model::Tl866iiPlus);
         assert_eq!(si.firmware_str, "01.4.86");
     }
@@ -258,5 +275,8 @@ mod tests {
         assert_eq!(si.model, Model::T76);
         assert!((si.vusb - 5.0).abs() < 1e-6);
         assert!(SystemInfo::parse(&m[..20]).is_err());
+        assert!(SystemInfo::parse(&m[..60]).is_err()); // USB speed at 0x3c missing
+        assert!(SystemInfo::parse(&m[..61]).is_ok());
+        assert!(SystemInfo::parse(&m[..6]).is_err());
     }
 }

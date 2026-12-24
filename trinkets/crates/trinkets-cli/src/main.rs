@@ -21,7 +21,7 @@ use std::{io::Write, process::ExitCode, sync::atomic::AtomicBool};
 use trinkets_core::{
     ChipDatabase, ChipEntry, ChipFilter, ChipParams,
     db::ChipRef,
-    xgecu::t48::{EXPECTED_FIRMWARE, Options, T48},
+    xgecu::t48::{EXPECTED_FIRMWARE, Options, Phase, T48, first_mismatch},
 };
 
 /// Never set: the CLI has no cancel button (Ctrl+C ends the process).
@@ -67,14 +67,6 @@ fn search(query: &str) {
         hits.len(),
         if hits.len() == 50 { " (first 50)" } else { "" }
     );
-}
-
-fn compare(a: &[u8], b: &[u8]) -> Option<(usize, u8, u8)> {
-    a.iter()
-        .zip(b)
-        .enumerate()
-        .find(|(_, (x, y))| x != y)
-        .map(|(i, (x, y))| (i, *x, *y))
 }
 
 /// Split `--flag value` options out of the positional arguments.
@@ -185,11 +177,19 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             img.resize(c.code_memory_size as usize, c.blank_value);
             if cmd == "write" {
-                s.program(&c, &img, true, &NO_CANCEL, progress("writing")).map_err(e)?;
-            }
-            let back = s.read_code(&c, &NO_CANCEL, progress("verifying")).map_err(e)?;
-            if let Some((a, x, y)) = compare(&img, &back) {
-                return Err(format!("verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}"));
+                // erase → restart → unprotect → write → restart → verify → protect
+                let mut w = progress("writing");
+                let mut v = progress("verifying");
+                s.program_verified(&img, true, &NO_CANCEL, |ph, d, t| match ph {
+                    Phase::Write => w(d, t),
+                    Phase::Verify => v(d, t),
+                })
+                .map_err(e)?;
+            } else {
+                let back = s.read_code(&c, &NO_CANCEL, progress("verifying")).map_err(e)?;
+                if let Some((a, x, y)) = first_mismatch(&img, &back) {
+                    return Err(format!("verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}"));
+                }
             }
             eprintln!("verify OK");
         }

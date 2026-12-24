@@ -69,9 +69,18 @@ pub struct Status {
     /// Non-zero when a verify-while-writing mismatch occurred.
     pub error: u8,
     pub address: u32,
-    pub c1: u16,
-    pub c2: u16,
+    /// Verify-while-writing: value read back from the device (minipro `c1`).
+    pub device: u16,
+    /// Verify-while-writing: value expected from the file (minipro `c2`).
+    pub expected: u16,
     pub overcurrent: bool,
+}
+
+/// Which direction a code-memory block transfer goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Read,
+    Write,
 }
 
 pub struct T48 {
@@ -136,10 +145,21 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 /// Protocol address of a code-memory byte offset (word-wide chips use word
-/// addresses; minipro `read_page_ram` / `write_page_ram`).
-fn code_address(chip: &ChipParams, byte_offset: usize) -> u32 {
+/// addresses; minipro `read_page_ram` / `write_page_ram`). minipro's read
+/// path keeps byte addresses for NAND; its write path has no such exception.
+fn code_address(chip: &ChipParams, byte_offset: usize, dir: Dir) -> u32 {
     let a = byte_offset as u32;
-    if chip.word_addressed() { a >> 1 } else { a }
+    let nand_read = dir == Dir::Read && chip.protocol_id == crate::chip::PROTOCOL_NAND;
+    if chip.word_addressed() && !nand_read { a >> 1 } else { a }
+}
+
+/// First differing offset: (offset, expected, actual).
+pub fn first_mismatch(expected: &[u8], actual: &[u8]) -> Option<(usize, u8, u8)> {
+    expected
+        .iter()
+        .zip(actual)
+        .position(|(a, b)| a != b)
+        .map(|i| (i, expected[i], actual[i]))
 }
 
 impl T48 {
@@ -214,8 +234,8 @@ impl T48 {
         let r = self.link.recv_min(32, 13)?;
         Ok(Status {
             error: r[0],
-            c1: u16::from_le_bytes([r[2], r[3]]),
-            c2: u16::from_le_bytes([r[4], r[5]]),
+            device: u16::from_le_bytes([r[2], r[3]]),
+            expected: u16::from_le_bytes([r[4], r[5]]),
             address: u32::from_le_bytes([r[8], r[9], r[10], r[11]]),
             overcurrent: r[12] != 0,
         })
@@ -260,7 +280,8 @@ impl T48 {
         self.link.write_payload(data)
     }
 
-    /// Chip erase (memory devices: num_fuses = 0, pld = 0).
+    /// Chip erase (memory devices: num_fuses = 0, pld = 0). Checks the
+    /// over-current flag afterwards (minipro does not; harmless extra query).
     pub fn erase(&mut self, num_fuses: u8, pld: u8) -> Result<()> {
         let mut m = [0u8; 15];
         m[0] = cmd::ERASE;
@@ -268,6 +289,9 @@ impl T48 {
         m[4] = pld;
         self.link.send(&m)?;
         self.link.recv(64)?;
+        if self.status()?.overcurrent {
+            return Err(Error::OverCurrent);
+        }
         Ok(())
     }
 
@@ -298,7 +322,7 @@ impl T48 {
         while out.len() < total {
             check_cancel(cancel)?;
             let len = (total - out.len()).min(bs);
-            let block = self.read_code_block(code_address(chip, out.len()), len)?;
+            let block = self.read_code_block(code_address(chip, out.len(), Dir::Read), len)?;
             out.extend_from_slice(&block);
             if self.status()?.overcurrent {
                 return Err(Error::OverCurrent);
@@ -332,49 +356,31 @@ impl T48 {
         buf.resize(total.div_ceil(bs) * bs, chip.blank_value);
         for (i, block) in buf.chunks(bs).enumerate() {
             check_cancel(cancel)?;
-            self.write_code_block(code_address(chip, i * bs), block)?;
+            self.write_code_block(code_address(chip, i * bs, Dir::Write), block)?;
             let st = self.status()?;
             if st.overcurrent {
                 return Err(Error::OverCurrent);
             }
             if st.error != 0 {
+                let (mask, w) = if chip.word_size() == 2 { (0xffff, 4) } else { (0xff, 2) };
                 return Err(Error::Device(format!(
-                    "write verify failed at 0x{:05x} (expected 0x{:02x}, got 0x{:02x})",
-                    st.address, st.c1, st.c2
+                    "write verify failed at 0x{:05x}: file 0x{:0w$x}, device 0x{:0w$x}",
+                    st.address,
+                    st.expected & mask,
+                    st.device & mask,
                 )));
             }
             progress(((i + 1) * bs).min(total), total);
         }
         Ok(())
     }
+}
 
-    /// Full programming sequence inside an open transaction, mirroring
-    /// minipro `action_write`: erase (if supported) → restart the transaction
-    /// → unprotect (if flagged) → write → protect (if flagged and enabled).
-    pub fn program(
-        &mut self,
-        chip: &ChipParams,
-        data: &[u8],
-        erase_first: bool,
-        cancel: &AtomicBool,
-        progress: impl FnMut(usize, usize),
-    ) -> Result<()> {
-        if erase_first && chip.can_erase() {
-            check_cancel(cancel)?;
-            self.erase(0, 0)?;
-            // minipro: "We must reset the transaction after the erase".
-            self.end()?;
-            self.begin(chip)?;
-        }
-        if self.options.unprotect_before_write && chip.off_protect_before() {
-            self.protect_off()?;
-        }
-        self.write_code(chip, data, cancel, progress)?;
-        if self.options.protect_after_write && chip.protect_after() {
-            self.protect_on()?;
-        }
-        Ok(())
-    }
+/// Progress phase reported by `Session::program_verified`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Write,
+    Verify,
 }
 
 /// An open T48 transaction. Dereferences to `T48`; sends END_TRANS on drop.
@@ -387,6 +393,88 @@ pub struct Session<'a> {
 impl Session<'_> {
     pub fn chip(&self) -> &ChipParams {
         self.chip
+    }
+
+    /// END_TRANS + BEGIN_TRANS. minipro restarts the transaction after an
+    /// erase and before a post-write verify ("for VCC verify to have
+    /// effect"). If BEGIN fails, `begin` has already powered the socket
+    /// down, so the guard is marked closed and drop sends nothing more.
+    pub fn restart(&mut self) -> Result<()> {
+        self.open = false;
+        self.t48.end()?;
+        self.t48.begin(self.chip)?;
+        self.open = true;
+        Ok(())
+    }
+
+    /// Erase (if supported and requested) → restart → unprotect (if flagged
+    /// and enabled) → write, as in minipro `action_write`. No verify and no
+    /// protect; see `program` and `program_verified`.
+    fn write_phase(
+        &mut self,
+        data: &[u8],
+        erase_first: bool,
+        cancel: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<()> {
+        let chip = self.chip;
+        if erase_first && chip.can_erase() {
+            check_cancel(cancel)?;
+            self.t48.erase(0, 0)?;
+            // minipro: "We must reset the transaction after the erase".
+            self.restart()?;
+        }
+        if self.t48.options.unprotect_before_write && chip.off_protect_before() {
+            self.t48.protect_off()?;
+        }
+        self.t48.write_code(chip, data, cancel, progress)
+    }
+
+    fn protect_phase(&mut self) -> Result<()> {
+        if self.t48.options.protect_after_write && self.chip.protect_after() {
+            self.t48.protect_on()?;
+        }
+        Ok(())
+    }
+
+    /// Program without a read-back verify (minipro `--skip-verify`): erase →
+    /// restart → unprotect → write → protect. The device still checks each
+    /// block while writing. If you verify afterwards, use `program_verified`
+    /// instead so protection is applied after the verify.
+    pub fn program(
+        &mut self,
+        data: &[u8],
+        erase_first: bool,
+        cancel: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<()> {
+        self.write_phase(data, erase_first, cancel, progress)?;
+        self.protect_phase()
+    }
+
+    /// Full minipro `action_write`: erase → restart → unprotect → write →
+    /// restart → read back and compare → protect. `data` is padded with the
+    /// blank value to the chip size for the comparison.
+    pub fn program_verified(
+        &mut self,
+        data: &[u8],
+        erase_first: bool,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(Phase, usize, usize),
+    ) -> Result<()> {
+        self.write_phase(data, erase_first, cancel, |d, t| progress(Phase::Write, d, t))?;
+        self.restart()?;
+        let back = self
+            .t48
+            .read_code(self.chip, cancel, |d, t| progress(Phase::Verify, d, t))?;
+        let mut img = data.to_vec();
+        img.resize(back.len(), self.chip.blank_value);
+        if let Some((a, x, y)) = first_mismatch(&img, &back) {
+            return Err(Error::Device(format!(
+                "verify failed at 0x{a:05x}: file 0x{x:02x}, chip 0x{y:02x}"
+            )));
+        }
+        self.protect_phase()
     }
 
     /// End the transaction and report whether END_TRANS succeeded.
@@ -423,6 +511,12 @@ mod tests {
     use crate::chip::builtin::SST27SF512_DIP28;
 
     #[test]
+    fn first_mismatch_reports_file_then_chip() {
+        assert_eq!(first_mismatch(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(first_mismatch(&[1, 2, 3], &[1, 9, 3]), Some((1, 2, 9)));
+    }
+
+    #[test]
     fn begin_packet_sst27sf512() {
         let m = begin_packet(&SST27SF512_DIP28, &Options::default());
         assert_eq!(m[0], 0x03);
@@ -456,8 +550,23 @@ mod tests {
     #[test]
     fn word_addressing() {
         let mut chip = SST27SF512_DIP28.clone();
-        assert_eq!(code_address(&chip, 0x400), 0x400);
+        assert_eq!(code_address(&chip, 0x400, Dir::Read), 0x400);
         chip.flags |= crate::chip::flag::DATA_BUS_WIDTH;
-        assert_eq!(code_address(&chip, 0x400), 0x200);
+        assert_eq!(code_address(&chip, 0x400, Dir::Read), 0x200);
+        assert_eq!(code_address(&chip, 0x400, Dir::Write), 0x200);
+        assert_eq!(chip.word_size(), 2);
+        // NAND: minipro halves on write but not on read.
+        let mut nand = chip.clone();
+        nand.protocol_id = crate::chip::PROTOCOL_NAND;
+        assert_eq!(code_address(&nand, 0x400, Dir::Read), 0x400);
+        assert_eq!(code_address(&nand, 0x400, Dir::Write), 0x200);
+        // PIC18F/J: 16-bit words but byte addresses.
+        for info in crate::chip::CHIP_INFO_PIC18 {
+            let mut pic = chip.clone();
+            pic.chip_info = info;
+            assert_eq!(code_address(&pic, 0x400, Dir::Read), 0x400);
+            assert_eq!(code_address(&pic, 0x400, Dir::Write), 0x400);
+            assert_eq!(pic.word_size(), 2);
+        }
     }
 }

@@ -21,6 +21,13 @@ pub mod flag {
 /// `IC2_ALG_SPI25F_1`, `IC2_ALG_AT45D`, `IC2_ALG_SPI25F_2`).
 pub const SPI_CLOCK_PROTOCOLS: [u8; 3] = [0x03, 0x04, 0x0f];
 
+/// Parallel NAND protocol (minipro `IC2_ALG_NAND`).
+pub const PROTOCOL_NAND: u8 = 0x2d;
+
+/// `chip_info` values of PIC18F / PIC18J parts (minipro
+/// `PIC_INSTR_WORD_WIDTH_16_PIC18F/J`): 16-bit words, byte-addressed code.
+pub const CHIP_INFO_PIC18: [u32; 2] = [0x82, 0x85];
+
 /// Raw parameters for one chip entry. These are sent mostly verbatim to the
 /// programmer in the BEGIN_TRANSACTION packet.
 #[derive(Debug, Clone)]
@@ -66,9 +73,22 @@ impl ChipParams {
         self.flags & flag::CHIP_ID != 0
     }
 
-    /// Code memory is addressed in 16-bit words (block addresses are halved).
+    fn is_pic18(&self) -> bool {
+        CHIP_INFO_PIC18.contains(&self.chip_info)
+    }
+
+    /// Code memory is addressed in 16-bit words: block addresses are halved
+    /// (minipro `data_org == MP_ORG_WORDS`, which it clears for PIC18).
+    /// minipro's read path additionally skips the halving for NAND; see
+    /// `t48::code_address`.
     pub fn word_addressed(&self) -> bool {
-        self.flags & flag::DATA_BUS_WIDTH != 0
+        self.flags & flag::DATA_BUS_WIDTH != 0 && !self.is_pic18()
+    }
+
+    /// Width of one data item in bytes (minipro `flags.word_size`): 2 for
+    /// 16-bit-bus chips and PIC18, else 1.
+    pub fn word_size(&self) -> usize {
+        if self.flags & flag::DATA_BUS_WIDTH != 0 || self.is_pic18() { 2 } else { 1 }
     }
 
     /// The chip must be unprotected before programming.

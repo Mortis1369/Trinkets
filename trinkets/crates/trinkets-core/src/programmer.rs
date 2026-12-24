@@ -334,7 +334,7 @@ impl Programmer for T48Programmer {
         let params = self.chip_params(chip)?;
         self.inner.options.unprotect_before_write = unprotect_before;
         let mut session = self.inner.session(&params)?;
-        session.program(&params, data, erase_first, cancel, progress)?;
+        session.program(data, erase_first, cancel, progress)?;
         session.finish()
     }
 }

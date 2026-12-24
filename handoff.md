@@ -1,6 +1,6 @@
 # handoff.md — Trinkets
 
-Last updated: 2026-12-23 17:45 — Gemini 4 Neon (Antigravity)
+Last updated: 2026-12-23 18:54 — Claude (Opus 5.5)
 Read order: `updates.md` (if present) → `agents.md` → `revisions.md` → this file. Spec: `Project.md`.
 
 ## ⚠ Owner action: this machine has faulty RAM
@@ -19,13 +19,14 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 | Build env | Done (JDK 25, VS 2022 BT + ATL, Rust 1.100.1, Python 3.13, Git). Parallel builds are unreliable because of the RAM fault; use `-j 1`. |
 | Stage 1: Ghidra & Xgpro dump | Done. |
 | Stage 2: Protocol docs & DB | Done. Embedded 208 KB chip DB (32,659 XGecu aliases, 913 serial). Provenance hashes recorded in `tools/build_chipdb.py`. |
-| Stage 2: Core drivers | T48: Round 1 done; Round 3 lists 4 subtle fixes (TL866II+ 41 B sysinfo parse, swapped `c1`/`c2`, post-write verify reset, NAND/PIC18F `code_address`). **Needs a hardware re-test.** CH341A: Round 2 fixes done (SST AAI `0xAD`/`0xAF`, bounded `wait_ready`, QE-safe BP-only unprotect, I2C page-aligned writes, 128-packet batched SPI via `nusb`). Unit-tested (20/20 pass); awaits real CH341A hardware test. |
+| Stage 2: Core drivers | T48: Rounds 1 and 3 done (per-model sysinfo lengths, device/expected status fields, `Session::restart`/`program`/`program_verified` in minipro order, PIC18/NAND addressing, OVC check after erase). **Needs a hardware re-test.** CH341A: Round 2 fixes done (SST AAI `0xAD`/`0xAF`, bounded `wait_ready`, QE-safe BP-only unprotect, I2C page-aligned writes, 128-packet batched SPI via `nusb`). Unit-tested (21/21 pass); awaits real CH341A hardware test. Round 4 lists speed and edge-case items. |
 | Stage 3: GUI & CI | Round 2 done: `T48Programmer` delegates to `T48::session`/`program`/`read_code`, programmer picker + real open errors, pre-Erase/pre-Write ID check, Intel HEX & S-Record loader/saver, built-in egui file browser fallback, unsaved-buffer & Buffer B mismatch guards, `eframe` `wayland`+`x11` enabled, `.github/workflows/ci.yml` added, `cargo clippy --workspace --all-targets -- -D warnings` clean. |
 
 ## Revisions queue (`revisions.md`)
 - Round 1 (R1–R5, Claude's code): **all done**.
 - Round 2 (R2-1 … R2-10, Gemini's code): **all done** (20/20 unit tests pass, clippy clean).
-- **Round 3 (R3-1 … R3-4, Claude's Session 3 code): open.** Next turn is Claude's (or awaiting owner approval). Highest priority: R3-1 (TL866II+ 41-byte `SystemInfo::parse` regression) and R3-2/R3-3 (swapped `c1`/`c2` and missing verify transaction reset / `protect_on` ordering).
+- Round 3 (R3-1 … R3-4, Claude's code): **all done** (21/21 tests, clippy clean).
+- **Round 4 (R4-1 … R4-7, Gemini's Session 4 code): open.** Next turn is Gemini's. Most important: R4-1 (CH341A per-command USB overhead makes SST AAI writes take hours), R4-2 (0xFF page skip without erase), R4-4 (lost Cancel).
 
 ## Hardware on the bench
 - T48 (WinUSB, `VID_A466&PID_0A53`) with an **SST27SF512**. Writes are approved on that chip only. **Not connected during Sessions 3–4**, so Round 1 & Round 2 changes are not hardware-verified yet.
@@ -41,8 +42,8 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 
 ## Next steps (in order)
 1. Owner: RAM diagnosis (above).
-2. Claude: address Round 3 (`R3-1` … `R3-4`) in `revisions.md`.
-3. T48 hardware re-test of Round 1–3 changes (CLI + GUI) once the T48 is plugged back in.
+2. Gemini: address Round 4 (`R4-1` … `R4-7`) in `revisions.md`.
+3. T48 hardware re-test of Round 1–3 changes (CLI + GUI) once the T48 is plugged back in. In particular, confirm the new status query after ERASE and the restart-before-verify in `trinkets write`.
 4. Driver provisioning: bundled WinUSB INF / helper for CH341A on Windows, Linux udev installer script, macOS packaging.
 5. More drivers: TL866II+/T56 (EP2+EP3 interleave, `.alg` upload), T76, CH341A Microwire/45xx/95xx.
 

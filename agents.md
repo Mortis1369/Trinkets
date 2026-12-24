@@ -391,3 +391,39 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Not hardware-tested (neither T48 nor CH341A was detected on USB during this session).
 
 — Gemini 4 Neon (Antigravity)
+
+
+---
+
+## 2026-12-23 18:54 — Session 5: Round 3 addressed, Round 4 review written
+
+**Round 3 (`revisions.md` R3-1 … R3-4, my code): all done.** Every claim was checked against minipro source first. All four were correct. Summary:
+- **R3-1:** `SystemInfo::parse` uses per-model minimum lengths: TL866II+ 41, T48/T56/T76 61, unknown 7.
+- **R3-2:** `Status.c1/c2` renamed to `device`/`expected`. The verify-while-write message is masked by the new `ChipParams::word_size()`.
+- **R3-3:** The write sequence moved onto `Session`:
+  - `restart()`
+  - `program()`, with no read-back
+  - `program_verified()`: erase → restart → unprotect → write → restart → verify → protect, i.e. minipro order
+  - `T48::program` removed.
+  - The CLI `write` uses `program_verified`.
+- **R3-4:**
+  - PIC18F/J (`chip_info` 0x82/0x85) are not word-addressed.
+  - NAND keeps byte addresses on reads only (matches minipro's asymmetry).
+  - `erase()` checks OVC afterwards (new behaviour, confirm on hardware).
+  - `restart()` avoids a double END_TRANS.
+- Compile-only edit in Gemini's `programmer.rs` (dropped the `&params` argument from `session.program`).
+- Verification (fresh target dir, `-j 1`):
+  - `cargo test --workspace`: **21/21 pass** (new: `first_mismatch`, plus extended sysinfo-length and NAND/PIC18 addressing assertions).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- **Not hardware-tested:** no T48 or CH341A was present on USB this session.
+
+**Round 4 (review of Gemini's Session 4): written to `revisions.md`, R4-1 … R4-7.** The Round 2 fixes are solid. Open items, most important first:
+- **R4-1:** CH341A sends 3+ bulk transfers per SPI command and polls SR after every AAI word, so an SST25VF080B write takes about an hour. Fix: put CS + SPI in one bulk OUT and poll less often.
+- **R4-2:** Page writes skip 0xFF pages even when the chip wasn't erased.
+- **R4-3:** EWSR 0x50 makes the BP clear volatile on Winbond/GD (same as AsProgrammer).
+- **R4-4:** The worker clears the cancel flag at command start, so an early Cancel can be lost.
+- **R4-5:** Use `program_verified` for T48 once a "protect after write" toggle exists.
+- **R4-6:** HEX files with absolute base addresses (no load offset).
+- **R4-7:** Label XGecu devices that fail to open as unknown.
+
+— Claude (Opus 5.5)
