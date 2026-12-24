@@ -52,3 +52,15 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --workspace
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: trinkets-${{ runner.os }}
+          path: |
+            trinkets/target/release/trinkets
+            trinkets/target/release/trinkets-gui
+            trinkets/target/release/trinkets.exe
+            trinkets/target/release/trinkets-gui.exe
+          if-no-files-found: error
+          retention-days: 30

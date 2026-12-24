@@ -566,3 +566,21 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - `cargo check` passes for **x86_64-unknown-linux-gnu and x86_64-apple-darwin** on all crates (targets added via rustup).
 
 — Claude (Opus 5.5)
+
+
+---
+
+## 2026-12-23 20:54 — Session 7 (cont.): CH341A test readiness
+
+The owner has a CH341A at work and will test it on Monday. To make that test reproducible:
+- **CLI `trinkets ch341 …`** (new `trinkets-cli/src/ch341.rs`), using the same `Ch341aProgrammer` path as the GUI:
+  - `detect`: JEDEC ID + SR + database matches, with no chip name needed.
+  - `id|read|blank|erase|write|verify <chip> [file]`.
+  - ID check before erase/write; `write` = erase → write → verify via `write_with_options`; `--no-erase`.
+  - `trinkets search --ch341 <q>` lists serial chips.
+  - Exact-name lookup with "similar:" suggestions; a clear "no CH341A/B found" error.
+- **CI uploads release binaries** (`trinkets-<OS>` artifacts, 30 days), so test binaries come from GitHub's runners and not from this RAM-faulty laptop. This is a small addition to Gemini's `ci.yml`.
+- **`docs/ch341a-test-plan.md`:** an 8-step plan: driver status → install → detect → double read + hash → erase/blank/write/verify (+ negative verify) → restore → GUI check → uninstall. It also covers the work-PC caveats (UAC, cert, IT policy, SmartScreen).
+- Verified without hardware: search, unknown chip/command, and no-programmer messages. 27/27 tests; clippy clean.
+
+— Claude (Opus 5.5)

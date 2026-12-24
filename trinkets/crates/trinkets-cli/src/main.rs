@@ -10,6 +10,9 @@
 //!   trinkets write   <chip> <in.bin>     (erase + write + verify; see --no-erase)
 //!   trinkets verify  <chip> <in.bin>
 //!   trinkets driver  [status|install|uninstall|udev]
+//!   trinkets ch341   detect                  (JEDEC ID + database matches)
+//!   trinkets ch341   id|read|blank|erase|write|verify <chip> [file]
+//!   trinkets search  --ch341 <query...>      (CH341A/serial chip list)
 //!
 //! Options (anywhere on the line):
 //!   --ovc <0-9>         VCC over-current trip level (0 = firmware default)
@@ -17,6 +20,8 @@
 //!   --no-unprotect      don't send PROTECT_OFF before writing
 //!   --protect           send PROTECT_ON after writing (chips that support it)
 //!   --no-erase          write without erasing first (chip must already be blank)
+
+mod ch341;
 
 use std::{io::Write, process::ExitCode, sync::atomic::AtomicBool};
 
@@ -55,13 +60,24 @@ fn chip(name: &str) -> Result<ChipParams, String> {
     Ok(params)
 }
 
-fn search(query: &str) {
+fn search(query: &str, ch341: bool) {
     let db = ChipDatabase::global();
-    let hits = db.search(query, ChipFilter::T48, 50);
+    let filter = if ch341 { ChipFilter::Ch341a } else { ChipFilter::T48 };
+    let hits = db.search(query, filter, 50);
     for r in &hits {
-        if let ChipRef::XgecuAlias(_) = r {
+        let wanted = match r {
+            ChipRef::XgecuAlias(_) => !ch341,
+            ChipRef::Serial(_) => ch341,
+        };
+        if wanted {
             let e = db.resolve(*r);
-            println!("{:<32} {:<20} {} bytes", e.name(), e.manufacturer(), e.capacity_bytes());
+            println!(
+                "{:<32} {:<20} {:<10} {} bytes",
+                e.name(),
+                e.manufacturer(),
+                e.family_label(),
+                e.capacity_bytes()
+            );
         }
     }
     eprintln!(
@@ -97,13 +113,21 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, Options), String> {
 fn run(args: &[String]) -> Result<(), String> {
     let e = |x: trinkets_core::Error| x.to_string();
     let no_erase = args.iter().any(|a| a == "--no-erase");
-    let args: Vec<String> = args.iter().filter(|a| *a != "--no-erase").cloned().collect();
+    let ch341_search = args.iter().any(|a| a == "--ch341");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--no-erase" && *a != "--ch341")
+        .cloned()
+        .collect();
     let (args, options) = parse_options(&args)?;
     let cmd = args.first().map(String::as_str).unwrap_or("info");
 
     if cmd == "search" {
-        search(&args[1..].join(" "));
+        search(&args[1..].join(" "), ch341_search);
         return Ok(());
+    }
+    if cmd == "ch341" {
+        return ch341::run(&args[1..], no_erase);
     }
     if cmd == "driver" {
         return driver(args.get(1).map(String::as_str).unwrap_or("status"));

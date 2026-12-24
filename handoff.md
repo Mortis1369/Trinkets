@@ -1,6 +1,6 @@
 # handoff.md — Trinkets
 
-Last updated: 2026-12-23 20:37 — Claude (Opus 5.5)
+Last updated: 2026-12-23 20:54 — Claude (Opus 5.5)
 Read order: `updates.md` (if present) → `agents.md` → `revisions.md` → this file. Spec: `Project.md`.
 
 ## ⚠ Owner action: this machine has faulty RAM
@@ -54,7 +54,7 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
    - If you write to the chip, restore from `T48 Dump/sst27sf512_original_backup.bin`.
 3. **Gemini:** Round 6 (R6-1, plus R6-2 once a CH341A is available). Also consider `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `trinkets-app` so release builds don't open a console window.
 4. Release packaging from CI: Windows .exe, macOS .app/.dmg, Linux AppImage with the udev rule.
-5. With a CH341A: hardware test, including `trinkets driver install` moving it off the WCH driver.
+5. **Owner, Monday (at work): CH341A test** following `docs/ch341a-test-plan.md`, using the CI artifact binaries (`trinkets-Windows`). Paste the outputs into `updates.md`.
 6. More drivers when hardware is available: TL866II+/T56/T76, CH341A Microwire/45xx/95xx.
 
 ## Version control
