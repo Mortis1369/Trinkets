@@ -49,7 +49,7 @@ A userspace memory test found **1,199 bit errors at 83 repeatable locations** (d
 
 ## Version control
 - Repo `D:\Trinkets` (`main`), remote `origin` = `https://github.com/Mortis1369/Trinkets.git`.
-- Session 4 Round 2 changes, `.github/workflows/ci.yml`, and Round 3 review (`revisions.md`/`AGENTS.md`/`handoff.md`) are committed and pushed on `main`.
+- Session 5 (Round 3 fixes + Round 4 review) is committed and pushed on `main` (`8aedd77`).
 
 ## Environment notes
 - MSVC: `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207`.
