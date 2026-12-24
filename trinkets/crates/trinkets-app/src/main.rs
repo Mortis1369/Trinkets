@@ -16,14 +16,19 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, RichText};
 use trinkets_core::{
     BinaryBuffer, ChipDatabase, ChipEntry, ChipFilter, DetectedProgrammer, DiffSummary,
+    ProgrammerKind,
     db::ChipRef,
     diff::compute_diff,
+    hexfile::{decode_image, encode_intel_hex},
 };
 
 use crate::{
+    file_dialog::{BrowserMode, BrowserOutcome, DialogResult, FileBrowserModal},
     hex_view::{CompareAction, HexViewState, show_side_by_side_compare, show_single_hex},
-    worker::{BufferSlot, HardwareWorker, LogLevel, WorkerCmd, WorkerEvent},
+    worker::{BufferSlot, DoneOutcome, HardwareWorker, LogLevel, WorkerCmd, WorkerEvent},
 };
+
+const VERIFY_READBACK_LABEL: &str = "Chip Readback (Verify)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -37,6 +42,45 @@ enum ConfirmAction {
     Write,
 }
 
+/// Deferred action waiting for the user to confirm discarding unsaved buffer edits.
+#[derive(Debug, Clone)]
+enum PendingBufferAction {
+    CreateNew,
+    PickOpenFile(BufferSlot),
+    LoadPath(BufferSlot, PathBuf),
+    ReadChip {
+        chip: ChipEntry,
+        target: BufferSlot,
+    },
+    CopyBToA,
+}
+
+impl PendingBufferAction {
+    fn target_slot(&self) -> BufferSlot {
+        match self {
+            Self::CreateNew | Self::CopyBToA => BufferSlot::A,
+            Self::PickOpenFile(slot)
+            | Self::LoadPath(slot, _)
+            | Self::ReadChip { target: slot, .. } => *slot,
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            Self::CreateNew => "create a new blank buffer",
+            Self::PickOpenFile(_) | Self::LoadPath(_, _) => "load a file",
+            Self::ReadChip { .. } => "read from the chip",
+            Self::CopyBToA => "copy Buffer B into Buffer A",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BrowserTarget {
+    Open(BufferSlot),
+    SaveA,
+}
+
 struct LogEntry {
     level: LogLevel,
     text: String,
@@ -45,6 +89,7 @@ struct LogEntry {
 struct TrinketsApp {
     worker: HardwareWorker,
     programmers: Vec<DetectedProgrammer>,
+    selected_programmer: Option<usize>,
     scanning: bool,
 
     // Chip database selection & search cache
@@ -63,7 +108,9 @@ struct TrinketsApp {
 
     // Programmer op options
     erase_before_write: bool,
+    unprotect_before_write: bool,
     verify_after_write: bool,
+    skip_id_check: bool,
     busy_label: Option<String>,
     progress: (usize, usize),
 
@@ -72,6 +119,9 @@ struct TrinketsApp {
     show_credits: bool,
     show_drivers: bool,
     confirm_action: Option<ConfirmAction>,
+    pending_overwrite: Option<PendingBufferAction>,
+    pending_verify_mismatch: Option<(DiffSummary, Vec<u8>)>,
+    file_browser: Option<(FileBrowserModal, BrowserTarget)>,
     logs: Vec<LogEntry>,
 }
 
@@ -89,6 +139,7 @@ impl TrinketsApp {
         let mut app = Self {
             worker,
             programmers: Vec::new(),
+            selected_programmer: None,
             scanning: true,
             chip_query: "SST27SF512".into(),
             chip_filter,
@@ -101,13 +152,18 @@ impl TrinketsApp {
             read_target: BufferSlot::A,
             hex_state: HexViewState::default(),
             erase_before_write: true,
+            unprotect_before_write: true,
             verify_after_write: true,
+            skip_id_check: false,
             busy_label: None,
             progress: (0, 0),
             show_console: true,
             show_credits: false,
             show_drivers: false,
             confirm_action: None,
+            pending_overwrite: None,
+            pending_verify_mismatch: None,
+            file_browser: None,
             logs: Vec::new(),
         };
         app.log(
@@ -141,28 +197,110 @@ impl TrinketsApp {
         self.diff = compute_diff(&self.buf_a.data, &self.buf_b.data);
     }
 
-    fn load_file_into(&mut self, slot: BufferSlot, path: PathBuf) {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let label = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let len = bytes.len();
-                let buf = BinaryBuffer::from_bytes(label.clone(), Some(path), bytes);
-                match slot {
-                    BufferSlot::A => self.buf_a = buf,
-                    BufferSlot::B => {
-                        self.buf_b = buf;
-                        self.view_mode = ViewMode::Compare;
-                    }
-                }
-                self.recompute_diff();
-                self.log(
-                    LogLevel::Ok,
-                    format!("Loaded {label} ({len} bytes) into Buffer {slot:?}"),
-                );
+    fn active_programmer(&self) -> Option<&DetectedProgrammer> {
+        self.selected_programmer
+            .and_then(|idx| self.programmers.get(idx))
+            .or_else(|| self.programmers.first())
+    }
+
+    fn preferred_programmer_kind(&self) -> Option<ProgrammerKind> {
+        self.selected_programmer
+            .and_then(|idx| self.programmers.get(idx))
+            .map(|p| p.kind)
+    }
+
+    fn slot_is_modified(&self, slot: BufferSlot) -> bool {
+        match slot {
+            BufferSlot::A => self.buf_a.modified,
+            BufferSlot::B => self.buf_b.modified,
+        }
+    }
+
+    /// Run `action` immediately if the target buffer has no unsaved edits, otherwise ask first.
+    fn request_buffer_action(&mut self, action: PendingBufferAction) {
+        if self.slot_is_modified(action.target_slot()) {
+            self.pending_overwrite = Some(action);
+        } else {
+            self.execute_buffer_action(action);
+        }
+    }
+
+    fn execute_buffer_action(&mut self, action: PendingBufferAction) {
+        match action {
+            PendingBufferAction::CreateNew => self.create_new_buffer(),
+            PendingBufferAction::PickOpenFile(slot) => self.open_file_dialog(slot),
+            PendingBufferAction::LoadPath(slot, path) => self.load_file_into(slot, path),
+            PendingBufferAction::ReadChip { chip, target } => {
+                self.busy_label = Some("Reading...".into());
+                self.worker.send(WorkerCmd::Read {
+                    chip,
+                    target,
+                    preferred: self.preferred_programmer_kind(),
+                });
             }
+            PendingBufferAction::CopyBToA => {
+                self.buf_a = self.buf_b.clone();
+                self.buf_a.modified = true;
+                self.recompute_diff();
+                self.log(LogLevel::Info, "Copied Buffer B into Buffer A.");
+            }
+        }
+    }
+
+    fn open_file_dialog(&mut self, slot: BufferSlot) {
+        let title = match slot {
+            BufferSlot::A => "Load Firmware Image into Buffer A",
+            BufferSlot::B => "Load Firmware Image into Buffer B (Compare)",
+        };
+        match file_dialog::pick_open_file(title) {
+            DialogResult::Selected(path) => self.load_file_into(slot, path),
+            DialogResult::Cancelled => {}
+            DialogResult::Unavailable => {
+                self.log(
+                    LogLevel::Info,
+                    "Native OS file dialog unavailable; opened built-in file browser.",
+                );
+                self.file_browser = Some((
+                    FileBrowserModal::new(title, BrowserMode::Open, None),
+                    BrowserTarget::Open(slot),
+                ));
+            }
+        }
+    }
+
+    fn load_file_into(&mut self, slot: BufferSlot, path: PathBuf) {
+        let blank = self
+            .selected_chip
+            .as_ref()
+            .map_or(0xff, ChipEntry::blank_value);
+        match std::fs::read(&path) {
+            Ok(raw) => match decode_image(&path, &raw, blank) {
+                Ok(img) => {
+                    let label = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let len = img.data.len();
+                    let fmt_label = img.format.label();
+                    let buf = BinaryBuffer::from_bytes(label.clone(), Some(path), img.data);
+                    match slot {
+                        BufferSlot::A => self.buf_a = buf,
+                        BufferSlot::B => {
+                            self.buf_b = buf;
+                            self.view_mode = ViewMode::Compare;
+                        }
+                    }
+                    self.recompute_diff();
+                    self.log(
+                        LogLevel::Ok,
+                        format!("Loaded {label} ({len} bytes, {fmt_label}) into Buffer {slot:?}"),
+                    );
+                }
+                Err(e) => self.log(
+                    LogLevel::Error,
+                    format!("Failed to decode {}: {e}", path.display()),
+                ),
+            },
             Err(e) => self.log(LogLevel::Error, format!("Failed to read file: {e}")),
         }
     }
@@ -177,21 +315,55 @@ impl TrinketsApp {
             .as_ref()
             .map(|c| format!("{}.bin", c.name().replace('@', "_")))
             .unwrap_or_else(|| "dump.bin".into());
-        if let Some(path) = file_dialog::pick_save_file("Save Binary Image", &default_name) {
-            match std::fs::write(&path, &self.buf_a.data) {
-                Ok(()) => {
-                    self.buf_a.path = Some(path.clone());
-                    if let Some(name) = path.file_name() {
-                        self.buf_a.label = name.to_string_lossy().into_owned();
-                    }
-                    self.buf_a.modified = false;
-                    self.log(
-                        LogLevel::Ok,
-                        format!("Saved {} bytes to {}", self.buf_a.len(), path.display()),
-                    );
-                }
-                Err(e) => self.log(LogLevel::Error, format!("Save failed: {e}")),
+        match file_dialog::pick_save_file("Save Firmware Image", &default_name) {
+            DialogResult::Selected(path) => self.write_buffer_a_to(path),
+            DialogResult::Cancelled => {}
+            DialogResult::Unavailable => {
+                self.log(
+                    LogLevel::Info,
+                    "Native OS save dialog unavailable; opened built-in file browser.",
+                );
+                self.file_browser = Some((
+                    FileBrowserModal::new(
+                        "Save Firmware Image",
+                        BrowserMode::Save,
+                        Some(&default_name),
+                    ),
+                    BrowserTarget::SaveA,
+                ));
             }
+        }
+    }
+
+    fn write_buffer_a_to(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let (write_res, fmt_label) = if ext == "hex" || ext == "ihx" {
+            let text = encode_intel_hex(&self.buf_a.data);
+            (std::fs::write(&path, text), "Intel HEX")
+        } else {
+            (std::fs::write(&path, &self.buf_a.data), "Raw Binary")
+        };
+        match write_res {
+            Ok(()) => {
+                self.buf_a.path = Some(path.clone());
+                if let Some(name) = path.file_name() {
+                    self.buf_a.label = name.to_string_lossy().into_owned();
+                }
+                self.buf_a.modified = false;
+                self.log(
+                    LogLevel::Ok,
+                    format!(
+                        "Saved {} bytes ({fmt_label}) to {}",
+                        self.buf_a.len(),
+                        path.display()
+                    ),
+                );
+            }
+            Err(e) => self.log(LogLevel::Error, format!("Save failed: {e}")),
         }
     }
 
@@ -213,27 +385,52 @@ impl TrinketsApp {
         );
     }
 
+    fn apply_verify_readback(&mut self, summary: DiffSummary, readback: Vec<u8>) {
+        self.buf_b = BinaryBuffer::from_bytes(VERIFY_READBACK_LABEL, None, readback);
+        self.diff = summary;
+        self.view_mode = ViewMode::Compare;
+        if let Some(first) = self.diff.ranges.first() {
+            self.hex_state.jump_to(first.start);
+        }
+    }
+
     fn poll_worker(&mut self) {
         while let Some(evt) = self.worker.try_recv() {
             match evt {
                 WorkerEvent::ScanResult(Ok(list)) => {
                     self.scanning = false;
-                    if let Some(first) = list.first() {
-                        let auto_filter = first.kind.chip_filter();
+                    // Keep previously selected programmer kind if still attached; otherwise pick first ready.
+                    let prev_kind = self.preferred_programmer_kind();
+                    self.selected_programmer = prev_kind
+                        .and_then(|k| list.iter().position(|p| p.kind == k && p.driver_ready))
+                        .or_else(|| list.iter().position(|p| p.driver_ready))
+                        .or_else(|| (!list.is_empty()).then_some(0));
+
+                    if let Some(active) = self
+                        .selected_programmer
+                        .and_then(|idx| list.get(idx))
+                    {
+                        let auto_filter = active.kind.chip_filter();
                         if auto_filter != self.chip_filter {
                             self.chip_filter = auto_filter;
                             self.refresh_search();
                         }
-                        self.log(
-                            LogLevel::Ok,
-                            format!(
-                                "Detected {} ({:04X}:{:04X}) — {}",
-                                first.kind.display_name(),
-                                first.vid,
-                                first.pid,
-                                first.details
-                            ),
-                        );
+                        for p in &list {
+                            self.log(
+                                if p.driver_ready {
+                                    LogLevel::Ok
+                                } else {
+                                    LogLevel::Warn
+                                },
+                                format!(
+                                    "Detected {} ({:04X}:{:04X}) — {}",
+                                    p.kind.display_name(),
+                                    p.vid,
+                                    p.pid,
+                                    p.details
+                                ),
+                            );
+                        }
                     } else {
                         self.log(
                             LogLevel::Warn,
@@ -299,20 +496,24 @@ impl TrinketsApp {
                 }
                 WorkerEvent::VerifyComplete { summary, readback } => {
                     if !summary.is_identical() {
-                        self.buf_b = BinaryBuffer::from_bytes("Chip Readback (Verify)", None, readback);
-                        self.diff = summary;
-                        self.view_mode = ViewMode::Compare;
-                        if let Some(first) = self.diff.ranges.first() {
-                            self.hex_state.jump_to(first.start);
+                        let b_is_safe_to_replace = self.buf_b.is_empty()
+                            || (self.buf_b.label == VERIFY_READBACK_LABEL && !self.buf_b.modified);
+                        if b_is_safe_to_replace {
+                            self.apply_verify_readback(summary, readback);
+                        } else {
+                            self.pending_verify_mismatch = Some((summary, readback));
                         }
                     }
                 }
-                WorkerEvent::Done { label, result } => {
+                WorkerEvent::Done { label, outcome } => {
                     self.busy_label = None;
                     self.progress = (0, 0);
-                    match result {
-                        Ok(msg) => self.log(LogLevel::Ok, format!("[{label}] {msg}")),
-                        Err(e) => self.log(LogLevel::Error, format!("[{label}] {e}")),
+                    match outcome {
+                        DoneOutcome::Ok(msg) => self.log(LogLevel::Ok, format!("[{label}] {msg}")),
+                        DoneOutcome::Cancelled => {
+                            self.log(LogLevel::Warn, format!("[{label}] Operation cancelled."))
+                        }
+                        DoneOutcome::Err(e) => self.log(LogLevel::Error, format!("[{label}] {e}")),
                     }
                 }
             }
@@ -330,19 +531,21 @@ impl TrinketsApp {
         for (idx, path) in dropped.into_iter().enumerate() {
             let slot = if idx == 0 && self.view_mode == ViewMode::HexEditor {
                 BufferSlot::A
-            } else if idx == 0 && !self.buf_a.is_empty() && self.buf_b.is_empty() {
-                BufferSlot::B
-            } else if idx >= 1 {
+            } else if idx >= 1 || (!self.buf_a.is_empty() && self.buf_b.is_empty()) {
                 BufferSlot::B
             } else {
                 BufferSlot::A
             };
-            self.load_file_into(slot, path);
+            self.request_buffer_action(PendingBufferAction::LoadPath(slot, path));
         }
     }
 
     fn has_ready_programmer(&self) -> bool {
-        self.programmers.iter().any(|p| p.driver_ready)
+        if let Some(p) = self.active_programmer() {
+            p.driver_ready
+        } else {
+            false
+        }
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -361,8 +564,8 @@ impl TrinketsApp {
 
             ui.separator();
 
-            // Connected programmer pill
-            if let Some(p) = self.programmers.first() {
+            // Active programmer pill
+            if let Some(p) = self.active_programmer() {
                 let (bg, fg) = if p.driver_ready {
                     (Color32::from_rgb(0x13, 0x33, 0x26), theme::OK_GREEN)
                 } else {
@@ -437,9 +640,14 @@ impl TrinketsApp {
     fn draw_left_panel(&mut self, ui: &mut egui::Ui) {
         let is_busy = self.busy_label.is_some();
 
-        // 1. Programmer Auto-Detection
+        // 1. Programmer Auto-Detection & Selection
         ui.horizontal(|ui| {
-            ui.label(RichText::new("PROGRAMMER").small().strong().color(theme::TEXT_MUTED));
+            ui.label(
+                RichText::new("PROGRAMMER")
+                    .small()
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(!self.scanning && !is_busy, egui::Button::new("Rescan"))
@@ -451,21 +659,36 @@ impl TrinketsApp {
             });
         });
 
-        egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(egui::Stroke::new(1.0, theme::BORDER))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if self.programmers.is_empty() {
+        let mut clicked_prog: Option<usize> = None;
+        if self.programmers.is_empty() {
+            egui::Frame::new()
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("Plug in a T48 or CH341A programmer and click Rescan.")
                             .small()
                             .color(theme::TEXT_DIM),
                     );
+                });
+        } else {
+            for (idx, p) in self.programmers.iter().enumerate() {
+                let is_selected = self.selected_programmer == Some(idx);
+                let border = if is_selected {
+                    theme::ACCENT
                 } else {
-                    for p in &self.programmers {
+                    theme::BORDER
+                };
+                egui::Frame::new()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(egui::Stroke::new(1.0, border))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let dot = if p.driver_ready {
                                 theme::OK_GREEN
@@ -473,7 +696,12 @@ impl TrinketsApp {
                                 theme::WARN_AMBER
                             };
                             ui.label(RichText::new("●").color(dot));
-                            ui.label(RichText::new(p.kind.display_name()).strong());
+                            if ui
+                                .selectable_label(is_selected, RichText::new(p.kind.display_name()).strong())
+                                .clicked()
+                            {
+                                clicked_prog = Some(idx);
+                            }
                         });
                         ui.label(
                             RichText::new(format!(
@@ -492,27 +720,38 @@ impl TrinketsApp {
                                     .color(theme::TEXT_DIM),
                             );
                         }
-                    }
+                    });
+            }
+        }
+        if let Some(idx) = clicked_prog {
+            self.selected_programmer = Some(idx);
+            if let Some(p) = self.programmers.get(idx) {
+                let filter = p.kind.chip_filter();
+                if filter != self.chip_filter {
+                    self.chip_filter = filter;
+                    self.refresh_search();
                 }
-            });
+            }
+        }
 
         ui.add_space(8.0);
 
         // 2. Buffer / File Operations
-        ui.label(RichText::new("BUFFER & FILES").small().strong().color(theme::TEXT_MUTED));
+        ui.label(
+            RichText::new("BUFFER & FILES")
+                .small()
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
         ui.horizontal_wrapped(|ui| {
             if ui.button("New").clicked() {
-                self.create_new_buffer();
+                self.request_buffer_action(PendingBufferAction::CreateNew);
             }
             if ui.button("Load").clicked() {
-                if let Some(p) = file_dialog::pick_open_file("Load Binary into Buffer A") {
-                    self.load_file_into(BufferSlot::A, p);
-                }
+                self.request_buffer_action(PendingBufferAction::PickOpenFile(BufferSlot::A));
             }
             if ui.button("Load B").clicked() {
-                if let Some(p) = file_dialog::pick_open_file("Load Binary into Buffer B (Compare)") {
-                    self.load_file_into(BufferSlot::B, p);
-                }
+                self.request_buffer_action(PendingBufferAction::PickOpenFile(BufferSlot::B));
             }
             if ui.button("Save").clicked() {
                 self.save_buffer_a();
@@ -522,52 +761,64 @@ impl TrinketsApp {
         ui.add_space(8.0);
 
         // 3. Hardware Operations
-        ui.label(RichText::new("DEVICE ACTIONS").small().strong().color(theme::TEXT_MUTED));
+        ui.label(
+            RichText::new("DEVICE ACTIONS")
+                .small()
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
+        let chip_can_erase = self
+            .selected_chip
+            .as_ref()
+            .is_some_and(ChipEntry::can_erase);
         let can_run = !is_busy && self.selected_chip.is_some() && self.has_ready_programmer();
 
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(can_run, egui::Button::new("Read ID"))
                 .clicked()
+                && let Some(chip) = self.selected_chip.clone()
             {
-                if let Some(chip) = self.selected_chip.clone() {
-                    self.busy_label = Some("Reading ID...".into());
-                    self.worker.send(WorkerCmd::ReadId { chip });
-                }
+                self.busy_label = Some("Reading ID...".into());
+                self.worker.send(WorkerCmd::ReadId {
+                    chip,
+                    preferred: self.preferred_programmer_kind(),
+                });
             }
             ui.add_enabled_ui(can_run, |ui| {
-                if theme::accent_button(ui, "Read Chip").clicked() {
-                    if let Some(chip) = self.selected_chip.clone() {
-                        let target = if self.view_mode == ViewMode::Compare {
-                            self.read_target
-                        } else {
-                            BufferSlot::A
-                        };
-                        self.busy_label = Some("Reading...".into());
-                        self.worker.send(WorkerCmd::Read { chip, target });
-                    }
+                if theme::accent_button(ui, "Read Chip").clicked()
+                    && let Some(chip) = self.selected_chip.clone()
+                {
+                    let target = if self.view_mode == ViewMode::Compare {
+                        self.read_target
+                    } else {
+                        BufferSlot::A
+                    };
+                    self.request_buffer_action(PendingBufferAction::ReadChip { chip, target });
                 }
             });
             if ui
                 .add_enabled(can_run, egui::Button::new("Blank Check"))
                 .clicked()
+                && let Some(chip) = self.selected_chip.clone()
             {
-                if let Some(chip) = self.selected_chip.clone() {
-                    self.busy_label = Some("Blank check...".into());
-                    self.worker.send(WorkerCmd::BlankCheck { chip });
-                }
+                self.busy_label = Some("Blank check...".into());
+                self.worker.send(WorkerCmd::BlankCheck {
+                    chip,
+                    preferred: self.preferred_programmer_kind(),
+                });
             }
             if ui
                 .add_enabled(can_run && !self.buf_a.is_empty(), egui::Button::new("Verify"))
                 .clicked()
+                && let Some(chip) = self.selected_chip.clone()
             {
-                if let Some(chip) = self.selected_chip.clone() {
-                    self.busy_label = Some("Verifying...".into());
-                    self.worker.send(WorkerCmd::Verify {
-                        chip,
-                        expected: self.buf_a.data.clone(),
-                    });
-                }
+                self.busy_label = Some("Verifying...".into());
+                self.worker.send(WorkerCmd::Verify {
+                    chip,
+                    expected: self.buf_a.data.clone(),
+                    preferred: self.preferred_programmer_kind(),
+                });
             }
         });
 
@@ -580,7 +831,7 @@ impl TrinketsApp {
         }
 
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_run, |ui| {
+            ui.add_enabled_ui(can_run && chip_can_erase, |ui| {
                 if theme::danger_button(ui, "Erase").clicked() {
                     self.confirm_action = Some(ConfirmAction::Erase);
                 }
@@ -596,16 +847,25 @@ impl TrinketsApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.erase_before_write, "Erase first");
             ui.checkbox(&mut self.verify_after_write, "Verify after");
+            ui.checkbox(&mut self.unprotect_before_write, "Unprotect")
+                .on_hover_text("Clear write-protect bits before programming (preserves QE/SRWD on SPI)");
+            ui.checkbox(&mut self.skip_id_check, "Skip ID check")
+                .on_hover_text("Bypass chip ID verification before Erase/Write (use with caution)");
         });
 
         ui.add_space(8.0);
         ui.separator();
 
         // 4. Chip Database Browser
-        ui.label(RichText::new("TARGET CHIP").small().strong().color(theme::TEXT_MUTED));
+        ui.label(
+            RichText::new("TARGET CHIP")
+                .small()
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
         ui.horizontal(|ui| {
             let mut changed = false;
             changed |= ui
@@ -639,7 +899,11 @@ impl TrinketsApp {
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(chip.name()).strong().color(theme::ACCENT_BRIGHT));
+                    ui.label(
+                        RichText::new(chip.name())
+                            .strong()
+                            .color(theme::ACCENT_BRIGHT),
+                    );
                     ui.label(
                         RichText::new(format!(
                             "{} • {} • {}",
@@ -672,10 +936,9 @@ impl TrinketsApp {
             .show(ui, |ui| {
                 for &chip_ref in &self.search_hits {
                     let entry = db.resolve(chip_ref);
-                    let is_selected = self
-                        .selected_chip
-                        .as_ref()
-                        .is_some_and(|c| c.name() == entry.name() && c.backend_label() == entry.backend_label());
+                    let is_selected = self.selected_chip.as_ref().is_some_and(|c| {
+                        c.name() == entry.name() && c.backend_label() == entry.backend_label()
+                    });
                     let label = format!(
                         "{}  [{}]",
                         entry.name(),
@@ -691,7 +954,11 @@ impl TrinketsApp {
     fn draw_bottom_panel(&mut self, ui: &mut egui::Ui) {
         // Status strip + live progress bar
         ui.horizontal(|ui| {
-            let toggle = if self.show_console { "▼ Output" } else { "▶ Output" };
+            let toggle = if self.show_console {
+                "▼ Output"
+            } else {
+                "▶ Output"
+            };
             if ui.small_button(toggle).clicked() {
                 self.show_console = !self.show_console;
             }
@@ -719,9 +986,10 @@ impl TrinketsApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.buf_a.is_empty() {
                     let sha = self.buf_a.sha256_hex();
+                    let mod_mark = if self.buf_a.modified { " *" } else { "" };
                     ui.label(
                         RichText::new(format!(
-                            "A: {} B  CRC32 {:08X}  SHA256 {}…",
+                            "A{mod_mark}: {} B  CRC32 {:08X}  SHA256 {}…",
                             self.buf_a.len(),
                             self.buf_a.crc32(),
                             &sha[..12]
@@ -756,12 +1024,17 @@ impl TrinketsApp {
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
+        // 1. Destructive hardware confirmation (Erase / Write)
         if let Some(action) = self.confirm_action.clone() {
             let chip_name = self
                 .selected_chip
                 .as_ref()
                 .map(|c| c.name().to_string())
                 .unwrap_or_default();
+            let prog_name = self
+                .active_programmer()
+                .map(|p| p.kind.display_name())
+                .unwrap_or("Auto");
             let title = match action {
                 ConfirmAction::Erase => "Confirm Chip Erase",
                 ConfirmAction::Write => "Confirm Chip Write",
@@ -774,20 +1047,23 @@ impl TrinketsApp {
                     match action {
                         ConfirmAction::Erase => {
                             ui.label(format!(
-                                "Erase all data on '{chip_name}'? This cannot be undone."
+                                "Erase all data on '{chip_name}' via {prog_name}? This cannot be undone."
                             ));
                         }
                         ConfirmAction::Write => {
                             ui.label(format!(
-                                "Write Buffer A ('{}', {} bytes, CRC32 {:08X}) to '{chip_name}'?",
+                                "Write Buffer A ('{}', {} bytes, CRC32 {:08X}) to '{chip_name}' via {prog_name}?",
                                 self.buf_a.label,
                                 self.buf_a.len(),
                                 self.buf_a.crc32()
                             ));
                             ui.label(
                                 RichText::new(format!(
-                                    "Erase before write: {}  •  Verify after write: {}",
-                                    self.erase_before_write, self.verify_after_write
+                                    "Erase: {}  •  Unprotect: {}  •  Verify: {}  •  ID check: {}",
+                                    self.erase_before_write,
+                                    self.unprotect_before_write,
+                                    self.verify_after_write,
+                                    !self.skip_id_check
                                 ))
                                 .small()
                                 .color(theme::TEXT_MUTED),
@@ -801,10 +1077,15 @@ impl TrinketsApp {
                         }
                         if theme::danger_button(ui, "Proceed").clicked() {
                             if let Some(chip) = self.selected_chip.clone() {
+                                let preferred = self.preferred_programmer_kind();
                                 match action {
                                     ConfirmAction::Erase => {
                                         self.busy_label = Some("Erasing...".into());
-                                        self.worker.send(WorkerCmd::Erase { chip });
+                                        self.worker.send(WorkerCmd::Erase {
+                                            chip,
+                                            skip_id_check: self.skip_id_check,
+                                            preferred,
+                                        });
                                     }
                                     ConfirmAction::Write => {
                                         self.busy_label = Some("Writing...".into());
@@ -812,7 +1093,10 @@ impl TrinketsApp {
                                             chip,
                                             data: self.buf_a.data.clone(),
                                             erase_first: self.erase_before_write,
+                                            unprotect_before: self.unprotect_before_write,
                                             verify_after: self.verify_after_write,
+                                            skip_id_check: self.skip_id_check,
+                                            preferred,
                                         });
                                     }
                                 }
@@ -823,6 +1107,87 @@ impl TrinketsApp {
                 });
         }
 
+        // 2. Unsaved buffer edits confirmation
+        if let Some(pending) = self.pending_overwrite.clone() {
+            let slot = pending.target_slot();
+            egui::Window::new("Unsaved Buffer Edits")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Buffer {slot:?} has unsaved edits. Discard changes to {}?",
+                        pending.description()
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.pending_overwrite = None;
+                        }
+                        if theme::danger_button(ui, "Discard & Continue").clicked() {
+                            self.pending_overwrite = None;
+                            self.execute_buffer_action(pending);
+                        }
+                    });
+                });
+        }
+
+        // 3. Verify mismatch when Buffer B already holds user data
+        if let Some((ref summary, _)) = self.pending_verify_mismatch {
+            let diff_bytes = summary.diff_bytes;
+            let regions = summary.ranges.len();
+            let b_label = self.buf_b.label.clone();
+            let mut replace = false;
+            let mut keep = false;
+            egui::Window::new("Verify Mismatch — Replace Buffer B?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Verify found {diff_bytes} differing bytes across {regions} regions."
+                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "Buffer B currently holds '{b_label}'. Replace Buffer B with the chip readback to inspect diffs?"
+                        ))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep Buffer B").clicked() {
+                            keep = true;
+                        }
+                        if theme::accent_button(ui, "Load Readback into B").clicked() {
+                            replace = true;
+                        }
+                    });
+                });
+            if replace {
+                if let Some((summary, readback)) = self.pending_verify_mismatch.take() {
+                    self.apply_verify_readback(summary, readback);
+                }
+            } else if keep {
+                self.pending_verify_mismatch = None;
+            }
+        }
+
+        // 4. Built-in egui file browser fallback
+        if let Some((mut browser, target)) = self.file_browser.take() {
+            match browser.show(ctx) {
+                BrowserOutcome::Open => {
+                    self.file_browser = Some((browser, target));
+                }
+                BrowserOutcome::Cancelled => {}
+                BrowserOutcome::Selected(path) => match target {
+                    BrowserTarget::Open(slot) => self.load_file_into(slot, path),
+                    BrowserTarget::SaveA => self.write_buffer_a_to(path),
+                },
+            }
+        }
+
+        // 5. Credits modal
         if self.show_credits {
             egui::Window::new("Credits & Open-Source Attribution")
                 .collapsible(false)
@@ -834,16 +1199,43 @@ impl TrinketsApp {
                             .strong()
                             .color(theme::ACCENT_BRIGHT),
                     );
-                    ui.label(RichText::new("License: GNU GPL-3.0-or-later").small().color(theme::TEXT_MUTED));
+                    ui.label(
+                        RichText::new("License: GNU GPL-3.0-or-later")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
                     ui.separator();
-                    ui.label(RichText::new("Trinkets builds upon protocol research and chip databases from:").small());
+                    ui.label(
+                        RichText::new(
+                            "Trinkets builds upon protocol research and chip databases from:",
+                        )
+                        .small(),
+                    );
                     ui.add_space(4.0);
                     ui.label(RichText::new("• minipro (GPLv3)").strong());
-                    ui.label(RichText::new("  XGecu T48/T56/TL866II+ USB protocol & infoic.xml device database.").small().color(theme::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(
+                            "  XGecu T48/T56/TL866II+ USB protocol & infoic.xml device database.",
+                        )
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
                     ui.label(RichText::new("• AsProgrammer — dregmod fork (MIT)").strong());
-                    ui.label(RichText::new("  CH341A SPI/I2C/Microwire protocol & chiplist.xml serial device table.").small().color(theme::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(
+                            "  CH341A SPI/I2C/Microwire protocol & chiplist.xml serial device table.",
+                        )
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
                     ui.label(RichText::new("• NeoProgrammer (GPLv3)").strong());
-                    ui.label(RichText::new("  CH341A/B device coverage, adapter notes, and flash robustness practices.").small().color(theme::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(
+                            "  CH341A/B device coverage, adapter notes, and flash robustness practices.",
+                        )
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
                     ui.add_space(10.0);
                     if theme::accent_button(ui, "Close").clicked() {
                         self.show_credits = false;
@@ -851,6 +1243,7 @@ impl TrinketsApp {
                 });
         }
 
+        // 6. Drivers & Cross-Platform USB Setup modal
         if self.show_drivers {
             let udev_rules = concat!(
                 "# Trinkets — XGecu & CH341A udev permissions\n",
@@ -864,21 +1257,53 @@ impl TrinketsApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("Pure-Rust userspace USB (nusb) — no libusb runtime required.").strong());
+                    ui.label(
+                        RichText::new(
+                            "Pure-Rust userspace USB (nusb) — no libusb runtime required.",
+                        )
+                        .strong(),
+                    );
                     ui.separator();
-                    ui.label(RichText::new("Windows:").strong().color(theme::ACCENT_BRIGHT));
-                    ui.label(RichText::new("• XGecu T48/T56/TL866II+ (VID A466 / PID 0A53): uses stock WinUSB.").small());
-                    ui.label(RichText::new("• CH341A/B (VID 1A86 / PID 5512): bind WinUSB (e.g. via Zadig) for direct SPI/I2C.").small());
+                    ui.label(
+                        RichText::new("Windows:")
+                            .strong()
+                            .color(theme::ACCENT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "• XGecu T48/T56/TL866II+ (VID A466 / PID 0A53): uses stock WinUSB.",
+                        )
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "• CH341A/B (VID 1A86 / PID 5512): bind WinUSB (e.g. via Zadig) for direct SPI/I2C.",
+                        )
+                        .small(),
+                    );
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Linux (/etc/udev/rules.d/99-trinkets.rules):").strong().color(theme::ACCENT_BRIGHT));
+                    ui.label(
+                        RichText::new("Linux (/etc/udev/rules.d/99-trinkets.rules):")
+                            .strong()
+                            .color(theme::ACCENT_BRIGHT),
+                    );
                     ui.code(udev_rules);
                     if ui.button("Copy udev rules").clicked() {
                         ctx.copy_text(udev_rules.to_string());
                         self.log(LogLevel::Ok, "Copied Linux udev rules to clipboard.");
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("macOS:").strong().color(theme::ACCENT_BRIGHT));
-                    ui.label(RichText::new("• Native IOKit userspace access works without kernel extensions.").small());
+                    ui.label(
+                        RichText::new("macOS:")
+                            .strong()
+                            .color(theme::ACCENT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "• Native IOKit userspace access works without kernel extensions.",
+                        )
+                        .small(),
+                    );
                     ui.add_space(8.0);
                     if theme::accent_button(ui, "Close").clicked() {
                         self.show_drivers = false;
@@ -945,23 +1370,21 @@ impl eframe::App for TrinketsApp {
                     ) {
                         CompareAction::None => {}
                         CompareAction::LoadA => {
-                            if let Some(p) = file_dialog::pick_open_file("Load Buffer A") {
-                                self.load_file_into(BufferSlot::A, p);
-                            }
+                            self.request_buffer_action(PendingBufferAction::PickOpenFile(
+                                BufferSlot::A,
+                            ));
                         }
                         CompareAction::LoadB => {
-                            if let Some(p) = file_dialog::pick_open_file("Load Buffer B") {
-                                self.load_file_into(BufferSlot::B, p);
-                            }
+                            self.request_buffer_action(PendingBufferAction::PickOpenFile(
+                                BufferSlot::B,
+                            ));
                         }
                         CompareAction::SwapAB => {
                             std::mem::swap(&mut self.buf_a, &mut self.buf_b);
                             self.recompute_diff();
                         }
                         CompareAction::CopyBToA => {
-                            self.buf_a = self.buf_b.clone();
-                            self.buf_a.modified = true;
-                            self.recompute_diff();
+                            self.request_buffer_action(PendingBufferAction::CopyBToA);
                         }
                     }
                 }

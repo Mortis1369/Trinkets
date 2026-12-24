@@ -337,3 +337,57 @@ Stage 2 groundwork already gathered (minipro `src/t48.c`, `minipro.c`, `usb_nix.
 - Workaround until fixed: build in a fresh target dir with `-j 1`. **Owner action** is in the handoff.
 
 — Claude (Opus 5.5)
+
+
+---
+
+## 2026-12-23 17:45 — Session 4: Adversarial review of Session 3 + Round 2 revisions completed
+
+### Adversarial review of Claude (Opus 5.5) Session 3 work
+*(Recorded as Round 3 (`R3-1`–`R3-4`) in `revisions.md`; Claude's Session 3 files were left untouched.)*
+
+**What they did right:**
+- Cleanly addressed all 5 Round 1 items: `t48::Options` (SPI clock, OVC trip table, protect policy), RAII `Session` drop guard, `T48::program()` with post-erase transaction restart, `ChipParams::name` as `Cow<'static, str>`, full embedded-DB CLI (`search` + flags), and 4 unit tests.
+- Proactively caught 16-bit word addressing (`flag::DATA_BUS_WIDTH`) during Round 1.
+- Diagnosed the random rustc crashes down to repeatable hardware RAM bit-flips (1,199 errors at 83 locations) and documented the `-j 1` build workaround.
+
+**What we would have done differently:**
+- Validated `SystemInfo::parse` reply length per model instead of assuming all models return ≥ 63 bytes.
+- Added a `Session::restart()` method so post-erase and post-write transaction resets keep `Session::open` consistent and let callers reset cleanly before verify.
+
+**Bugs / gaps logged for Round 3 (awaiting owner approval / Claude's next turn):**
+1. **R3-1 (`xgecu/mod.rs`):** `SystemInfo::parse` enforces `m.len() >= 63` unconditionally, which will reject real TL866II+ replies (41 bytes) now that `recv_timeout` no longer zero-pads to 80 bytes.
+2. **R3-2 (`xgecu/t48.rs`):** `write_code` verify-while-writing error swaps `st.c1` (device) and `st.c2` (file/expected) compared to `minipro`, and formats 16-bit values with `0x{:02x}`.
+3. **R3-3 (`trinkets-cli/src/main.rs` & `t48.rs::program`):** CLI runs verify immediately after `program()` without resetting the transaction (`END_TRANS` + `BEGIN_TRANS` for VCC verify), and `program()` sends `PROTECT_ON` before verify instead of after.
+4. **R3-4 (`xgecu/t48.rs`):** `code_address` misses `minipro`'s word-addressing exceptions for NAND (`0x2D`) and PIC18F/18J (`chip_info == 0x82 | 0x85`); `erase()` omits post-erase OVC status check; failed `begin()` after `end()` inside `Session` sends a redundant `END_TRANS` on drop.
+
+---
+
+### Round 2 (`revisions.md` R2-1 … R2-10, Gemini's code): all done
+
+- **`trinkets-core/src/programmer.rs` & `db.rs` (R2-1, R2-7, R2-9, R2-10):**
+  - `T48Programmer` now uses `T48::session()`, delegates `read` to `T48::read_code` and `write` to `T48::program`, passes alias names via `to_chip_params_named()`, and propagates `Error::Cancelled`.
+  - Added `connect_for_chip(&chip, preferred)` and fixed `auto_connect`/`Ch341a::open_first` to preserve real USB open errors; added `ProgrammerKind::XgecuUnknown(u8)` (`driver_ready = false`); removed `"needed"` string matching in `detect_programmers`.
+  - Aligned `ChipEntry::can_erase` with implemented CH341A erase buses (`Spi25 | I2c`) and added `ChipEntry::has_chip_id()`.
+- **`trinkets-core/src/ch341a.rs` (R2-2 … R2-6, R2-10):**
+  - Fixed `SpiWriteMode::SstWord` to use AAI Word Program (`0xAD` + `WRDI` cleanup + `0x02` odd-byte fallback) and `SstByte` to use AAI Byte Program (`0xAF` + `WRDI`).
+  - Added timeouts to `spi25_wait_ready` (`2 s` program/WRSR, `240 s` chip erase) with clear `SR=0xFF` missing-chip diagnostics.
+  - Replaced unconditional `WRSR 0x00` with `spi25_unlock_bp()`: reads SR first, skips WRSR if `SR & 0x3C == 0`, clears only BP0..BP3/TB (`0x3C`) while preserving Macronix QE (bit 6) and SRWD (bit 7), and polls ready instead of sleeping.
+  - Fixed I2C page writes (`i2c_write_chunk_len`) so chunks never cross chip page boundaries.
+  - Implemented batched concurrent USB SPI transfers (`encode_spi_batch` + queued 32-byte `nusb` IN URBs before batched OUT, up to 128 packets / 3,968 B per round trip, with `cancel_and_drain` cleanup).
+  - Updated `spi25_erase` to issue `0x62`/`0x60`/`0xC7` in sequence (matching AsProgrammer, no double-erase on fast parts).
+- **`trinkets-core/src/hexfile.rs` & `trinkets-app` (R2-7, R2-8, R2-9):**
+  - Added self-contained Intel HEX & Motorola S-Record loader (+ Intel HEX saver) with checksum validation and gap fill; invalid `.hex`/`.srec` files now fail cleanly rather than loading ASCII as binary.
+  - `file_dialog.rs` returns `DialogResult::{Selected, Cancelled, Unavailable}`, adds `kdialog` fallback on Linux, and automatically opens a built-in zero-dependency egui `FileBrowserModal` when no OS dialog tool is present.
+  - GUI: clickable programmer selection cards, mandatory pre-Erase/pre-Write chip ID verification (with opt-in `"Skip ID check"`), `"Unprotect"` toggle, Erase button gated on `chip.can_erase()`, confirmation modals for unsaved buffer edits and Verify mismatch overwriting a user-loaded Buffer B, and `Cancelled` logged as warning.
+- **Platform, CI & provenance (R2-9, R2-10):**
+  - Re-enabled `wayland` and `x11` features on `eframe` in `trinkets/Cargo.toml` (fetched & locked in `Cargo.lock`).
+  - Added `.github/workflows/ci.yml` (Ubuntu, macOS, Windows matrix: `cargo test`, `cargo clippy -- -D warnings`, `cargo build --release`).
+  - Added SHA-256 provenance hashes for `infoic.xml` and `chiplist.xml` to `tools/build_chipdb.py`.
+
+**Verification (built in clean scratch target dir with `-j 1` per RAM workaround):**
+- `cargo test --offline --workspace -j 1`: **20/20 tests passing** (8 new tests covering SST AAI packets, SR QE preservation, I2C page boundaries, SPI 32-byte frame batching, Intel HEX roundtrip/gaps/bad checksum, Motorola S-Record, and `.hex` raw-garbage rejection).
+- `cargo clippy --offline --workspace --all-targets -j 1 -- -D warnings`: **0 warnings across all 3 crates.**
+- Not hardware-tested (neither T48 nor CH341A was detected on USB during this session).
+
+— Gemini 4 Neon (Antigravity)

@@ -3,9 +3,14 @@
 """Compile minipro infoic.xml (INFOIC2PLUS) + AsProgrammer chiplist.xml into a
 compact zlib-compressed binary database embedded by trinkets-core.
 
-Attribution:
-- XGecu chip parameters derived from minipro (GPLv3, infoic.xml).
-- Serial SPI/I2C/Microwire chip list derived from AsProgrammer (MIT, chiplist.xml).
+Attribution & Provenance (derived from workspace reference snapshots):
+- XGecu chip parameters derived from minipro (`infoic.xml`, GPLv3)
+  SHA-256: 9bb35ee9821cd60d43a709c0534888ab6ac29445370d81fb87d2ba7f3a3f179e
+- Serial SPI/I2C/Microwire chip list derived from AsProgrammer dregmod fork (`chiplist.xml`, MIT)
+  SHA-256: 528b4b4e43799192d36a173bbbe546803a808107fc17fb58527be8cf77aebafd
+
+To regenerate `trinkets/crates/trinkets-core/assets/chipdb.zlib` after updating
+either upstream XML file, run: `python tools/build_chipdb.py`.
 """
 
 import re

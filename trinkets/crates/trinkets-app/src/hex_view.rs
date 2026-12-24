@@ -9,23 +9,13 @@ use crate::theme;
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 20.0;
 
+#[derive(Default)]
 pub struct HexViewState {
     pub selected_offset: Option<usize>,
     pub goto_input: String,
     pub edit_hex_input: String,
     /// When set, the next frame scrolls directly to this byte offset's row.
     pub scroll_to_offset: Option<usize>,
-}
-
-impl Default for HexViewState {
-    fn default() -> Self {
-        Self {
-            selected_offset: None,
-            goto_input: String::new(),
-            edit_hex_input: String::new(),
-            scroll_to_offset: None,
-        }
-    }
 }
 
 impl HexViewState {
@@ -59,13 +49,17 @@ pub fn show_single_hex(ui: &mut Ui, buf: &mut BinaryBuffer, state: &mut HexViewS
         if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             || ui.button("Jump").clicked()
         {
-            let trimmed = state.goto_input.trim().trim_start_matches("0x").trim_start_matches("0X");
-            if let Ok(off) = usize::from_str_radix(trimmed, 16) {
-                if !buf.is_empty() {
-                    let clamped = off.min(buf.len() - 1);
-                    state.jump_to(clamped);
-                    state.edit_hex_input = format!("{:02X}", buf.data[clamped]);
-                }
+            let trimmed = state
+                .goto_input
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if let Ok(off) = usize::from_str_radix(trimmed, 16)
+                && !buf.is_empty()
+            {
+                let clamped = off.min(buf.len() - 1);
+                state.jump_to(clamped);
+                state.edit_hex_input = format!("{:02X}", buf.data[clamped]);
             }
         }
 
@@ -83,16 +77,14 @@ pub fn show_single_hex(ui: &mut Ui, buf: &mut BinaryBuffer, state: &mut HexViewS
                     .desired_width(36.0)
                     .font(FontId::monospace(12.5)),
             );
-            if (edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Set Byte").clicked()
+            if ((edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.button("Set Byte").clicked())
+                && let Ok(v) = u8::from_str_radix(state.edit_hex_input.trim(), 16)
+                && buf.data[off] != v
             {
-                if let Ok(v) = u8::from_str_radix(state.edit_hex_input.trim(), 16) {
-                    if buf.data[off] != v {
-                        buf.data[off] = v;
-                        buf.modified = true;
-                        edited = true;
-                    }
-                }
+                buf.data[off] = v;
+                buf.modified = true;
+                edited = true;
             }
             ui.label(
                 RichText::new(format!("dec {cur:3}  bin {cur:08b}  '{}'", ascii_char(cur)))

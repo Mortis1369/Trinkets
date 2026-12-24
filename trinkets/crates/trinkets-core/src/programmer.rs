@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nusb::MaybeFuture;
 
 use crate::{
-    Error, Result,
+    ChipParams, Error, Result,
     ch341a::{self, Ch341a},
     db::{ChipEntry, ChipFilter, SerialBus},
     xgecu::{self, Link, Model, t48::T48},
@@ -24,6 +24,7 @@ pub enum ProgrammerKind {
     XgecuT56,
     XgecuT76,
     XgecuTl866A,
+    XgecuUnknown(u8),
     Ch341a,
 }
 
@@ -35,6 +36,7 @@ impl ProgrammerKind {
             Self::XgecuT56 => "XGecu T56",
             Self::XgecuT76 => "XGecu T76",
             Self::XgecuTl866A => "MiniPro TL866A/CS",
+            Self::XgecuUnknown(_) => "XGecu (Unknown Model)",
             Self::Ch341a => "WCH CH341A/B",
         }
     }
@@ -43,14 +45,24 @@ impl ProgrammerKind {
         match self {
             Self::XgecuT48 => ChipFilter::T48,
             Self::Ch341a => ChipFilter::Ch341a,
-            Self::XgecuTl866iiPlus | Self::XgecuT56 | Self::XgecuT76 | Self::XgecuTl866A => {
-                ChipFilter::XgecuAll
-            }
+            Self::XgecuTl866iiPlus
+            | Self::XgecuT56
+            | Self::XgecuT76
+            | Self::XgecuTl866A
+            | Self::XgecuUnknown(_) => ChipFilter::XgecuAll,
         }
     }
 
     pub fn is_driver_implemented(self) -> bool {
         matches!(self, Self::XgecuT48 | Self::Ch341a)
+    }
+
+    pub fn matches_chip(self, chip: &ChipEntry) -> bool {
+        match (self, chip) {
+            (Self::XgecuT48, ChipEntry::Xgecu { record, .. }) => record.supports_t48(),
+            (Self::Ch341a, ChipEntry::Serial { .. }) => true,
+            _ => false,
+        }
     }
 }
 
@@ -123,6 +135,7 @@ pub trait Programmer {
         chip: &ChipEntry,
         data: &[u8],
         erase_first: bool,
+        unprotect_before: bool,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()>;
@@ -146,10 +159,13 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                             Model::T56 => ProgrammerKind::XgecuT56,
                             Model::Tl866iiPlus => ProgrammerKind::XgecuTl866iiPlus,
                             Model::T76 => ProgrammerKind::XgecuT76,
-                            Model::Unknown(_) => ProgrammerKind::XgecuT48,
+                            Model::Unknown(code) => ProgrammerKind::XgecuUnknown(code),
                         };
                         let speed = if si.usb_speed == 1 { "HS" } else { "FS" };
-                        let mut details = format!("VUSB {:.2} V, USB {}", si.vusb, speed);
+                        let mut details = match si.model {
+                            Model::Unknown(code) => format!("unsupported model byte 0x{code:02x}"),
+                            _ => format!("VUSB {:.2} V, USB {}", si.vusb, speed),
+                        };
                         if si.bootloader {
                             details.push_str(" [BOOTLOADER]");
                         }
@@ -199,11 +215,13 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                 });
             }
             (ch341a::VID, ch341a::PID) => {
-                let details = match Ch341a::open(&d) {
-                    Ok(c) => format!("IC rev 0x{:02x}, SPI/I2C mode", c.ic_version),
-                    Err(e) => format!("detected on USB (WinUSB/permission needed: {e})"),
+                let (details, driver_ready) = match Ch341a::open(&d) {
+                    Ok(c) => (format!("IC rev 0x{:02x}, SPI/I2C mode", c.ic_version), true),
+                    Err(e) => (
+                        format!("detected on USB (WinUSB/permission error: {e})"),
+                        false,
+                    ),
                 };
-                let ready = !details.contains("needed");
                 found.push(DetectedProgrammer {
                     kind: ProgrammerKind::Ch341a,
                     vid,
@@ -211,7 +229,7 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
                     firmware: "CH341A/B".into(),
                     serial: String::new(),
                     details,
-                    driver_ready: ready,
+                    driver_ready,
                 });
             }
             _ => {}
@@ -221,7 +239,7 @@ pub fn detect_programmers() -> Result<Vec<DetectedProgrammer>> {
     Ok(found)
 }
 
-/// Active driver adapter for XGecu T48 (wraps `xgecu::t48::T48`).
+/// Active driver adapter for XGecu T48 (delegates to `xgecu::t48::T48`).
 pub struct T48Programmer {
     inner: T48,
     info: DetectedProgrammer,
@@ -244,12 +262,8 @@ impl T48Programmer {
         Ok(Self { inner, info })
     }
 
-    fn with_transaction<T>(
-        &mut self,
-        chip: &ChipEntry,
-        f: impl FnOnce(&mut T48, &crate::ChipParams) -> Result<T>,
-    ) -> Result<T> {
-        let ChipEntry::Xgecu { record, .. } = chip else {
+    fn chip_params(&self, chip: &ChipEntry) -> Result<ChipParams> {
+        let ChipEntry::Xgecu { name, record, .. } = chip else {
             return Err(Error::Device(
                 "Selected chip is a Serial/CH341A entry; choose an XGecu chip for T48".into(),
             ));
@@ -260,19 +274,7 @@ impl T48Programmer {
                 chip.name()
             )));
         }
-        let params = record.to_chip_params();
-        if let Err(e) = self.inner.begin(&params) {
-            // Always send END_TRANS if begin tripped OVC so socket power is cut cleanly.
-            let _ = self.inner.end();
-            return Err(e);
-        }
-        let res = f(&mut self.inner, &params);
-        let end_res = self.inner.end();
-        match (res, end_res) {
-            (Ok(val), Ok(())) => Ok(val),
-            (Err(e), _) => Err(e),
-            (Ok(_), Err(e)) => Err(e),
-        }
+        Ok(record.to_chip_params_named(name.clone()))
     }
 }
 
@@ -282,14 +284,15 @@ impl Programmer for T48Programmer {
     }
 
     fn read_id(&mut self, chip: &ChipEntry) -> Result<ChipIdResult> {
-        self.with_transaction(chip, |t48, params| {
-            let (ty, id) = t48.read_id(params)?;
-            Ok(ChipIdResult {
-                id,
-                expected: params.chip_id,
-                id_type: ty,
-                matches: !params.has_chip_id() || id == params.chip_id,
-            })
+        let params = self.chip_params(chip)?;
+        let mut session = self.inner.session(&params)?;
+        let (ty, id) = session.read_id(&params)?;
+        session.finish()?;
+        Ok(ChipIdResult {
+            id,
+            expected: params.chip_id,
+            id_type: ty,
+            matches: !params.has_chip_id() || id == params.chip_id,
         })
     }
 
@@ -299,37 +302,24 @@ impl Programmer for T48Programmer {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Vec<u8>> {
-        self.with_transaction(chip, |t48, params| {
-            let total = params.code_memory_size as usize;
-            let bs = (params.read_buffer_size as usize).min(total).max(1);
-            let mut out = Vec::with_capacity(total);
-            while out.len() < total {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Device("operation cancelled".into()));
-                }
-                let addr = out.len() as u32;
-                let req = (total - out.len()).min(bs);
-                out.extend(t48.read_code_block(addr, req)?);
-                if t48.status()?.overcurrent {
-                    return Err(Error::OverCurrent);
-                }
-                progress(out.len().min(total), total);
-            }
-            out.truncate(total);
-            Ok(out)
-        })
+        let params = self.chip_params(chip)?;
+        let mut session = self.inner.session(&params)?;
+        let data = session.read_code(&params, cancel, progress)?;
+        session.finish()?;
+        Ok(data)
     }
 
     fn erase(&mut self, chip: &ChipEntry, cancel: &AtomicBool) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Device("operation cancelled".into()));
+            return Err(Error::Cancelled);
         }
-        self.with_transaction(chip, |t48, params| {
-            if !params.can_erase() {
-                return Err(Error::Device("chip is not electrically erasable".into()));
-            }
-            t48.erase(0, 0)
-        })
+        let params = self.chip_params(chip)?;
+        if !params.can_erase() {
+            return Err(Error::Device("chip is not electrically erasable".into()));
+        }
+        let mut session = self.inner.session(&params)?;
+        session.erase(0, 0)?;
+        session.finish()
     }
 
     fn write(
@@ -337,38 +327,15 @@ impl Programmer for T48Programmer {
         chip: &ChipEntry,
         data: &[u8],
         erase_first: bool,
+        unprotect_before: bool,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
-        self.with_transaction(chip, |t48, params| {
-            if erase_first && params.can_erase() {
-                t48.erase(0, 0)?;
-            }
-            let total = params.code_memory_size as usize;
-            let bs = (params.write_buffer_size as usize).max(1);
-            let mut buf = data.to_vec();
-            buf.resize(total, params.blank_value);
-            for (i, block) in buf.chunks(bs).enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Device("operation cancelled".into()));
-                }
-                let mut b = block.to_vec();
-                b.resize(bs, params.blank_value);
-                t48.write_code_block((i * bs) as u32, &b)?;
-                let st = t48.status()?;
-                if st.overcurrent {
-                    return Err(Error::OverCurrent);
-                }
-                if st.error != 0 {
-                    return Err(Error::Device(format!(
-                        "write verify failed at 0x{:05x} (expected 0x{:02x}, got 0x{:02x})",
-                        st.address, st.c1, st.c2
-                    )));
-                }
-                progress(((i + 1) * bs).min(total), total);
-            }
-            Ok(())
-        })
+        let params = self.chip_params(chip)?;
+        self.inner.options.unprotect_before_write = unprotect_before;
+        let mut session = self.inner.session(&params)?;
+        session.program(&params, data, erase_first, cancel, progress)?;
+        session.finish()
     }
 }
 
@@ -454,6 +421,7 @@ impl Programmer for Ch341aProgrammer {
         chip: &ChipEntry,
         data: &[u8],
         erase_first: bool,
+        unprotect_before: bool,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
@@ -461,19 +429,52 @@ impl Programmer for Ch341aProgrammer {
             return Err(Error::Device("choose a CH341A/Serial chip".into()));
         };
         if erase_first {
-            self.inner.erase_chip(sc, cancel)?;
+            self.inner.erase_chip_with_options(sc, unprotect_before, cancel)?;
         }
-        self.inner.write_chip(sc, data, cancel, progress)
+        self.inner
+            .write_chip_with_options(sc, data, unprotect_before && !erase_first, cancel, progress)
     }
 }
 
-/// Automatically open the first ready, supported programmer connected to the host.
+/// Open the programmer matching `chip` (honoring `preferred` if set), surfacing real open errors
+/// (e.g. device busy / bootloader / permissions) instead of collapsing them into `NoProgrammer`.
+pub fn connect_for_chip(
+    chip: &ChipEntry,
+    preferred: Option<ProgrammerKind>,
+) -> Result<Box<dyn Programmer + Send>> {
+    if let Some(kind) = preferred
+        && !kind.matches_chip(chip)
+    {
+        return Err(Error::Device(format!(
+            "Selected programmer '{}' does not match chip '{}' ({})",
+            kind.display_name(),
+            chip.name(),
+            chip.backend_label()
+        )));
+    }
+    match chip {
+        ChipEntry::Xgecu { .. } => Ok(Box::new(T48Programmer::open_first()?)),
+        ChipEntry::Serial { .. } => Ok(Box::new(Ch341aProgrammer::open_first()?)),
+    }
+}
+
+/// Automatically open the first ready, supported programmer connected to the host,
+/// preserving the first real open error if a programmer is present but unusable.
 pub fn auto_connect() -> Result<Box<dyn Programmer + Send>> {
-    if let Ok(t48) = T48Programmer::open_first() {
-        return Ok(Box::new(t48));
+    let mut first_err: Option<Error> = None;
+    match T48Programmer::open_first() {
+        Ok(t48) => return Ok(Box::new(t48)),
+        Err(Error::NoProgrammer) => {}
+        Err(e) => first_err = Some(e),
     }
-    if let Ok(ch) = Ch341aProgrammer::open_first() {
-        return Ok(Box::new(ch));
+    match Ch341aProgrammer::open_first() {
+        Ok(ch) => return Ok(Box::new(ch)),
+        Err(Error::NoProgrammer) => {}
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
     }
-    Err(Error::NoProgrammer)
+    Err(first_err.unwrap_or(Error::NoProgrammer))
 }

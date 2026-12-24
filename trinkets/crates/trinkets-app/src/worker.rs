@@ -9,9 +9,9 @@ use std::sync::{
 use std::thread;
 
 use trinkets_core::{
-    ChipEntry, DetectedProgrammer,
+    ChipEntry, DetectedProgrammer, Error, ProgrammerKind,
     diff::{DiffSummary, compute_diff},
-    programmer::{BlankCheckResult, ChipIdResult, auto_connect, detect_programmers},
+    programmer::{BlankCheckResult, ChipIdResult, connect_for_chip, detect_programmers},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,30 +28,55 @@ pub enum LogLevel {
     Error,
 }
 
+pub enum DoneOutcome {
+    Ok(String),
+    Cancelled,
+    Err(String),
+}
+
+impl DoneOutcome {
+    fn from_result<T>(res: trinkets_core::Result<T>, ok_msg: impl FnOnce(T) -> String) -> Self {
+        match res {
+            Ok(v) => Self::Ok(ok_msg(v)),
+            Err(Error::Cancelled) => Self::Cancelled,
+            Err(e) => Self::Err(e.to_string()),
+        }
+    }
+}
+
 pub enum WorkerCmd {
     ScanProgrammers,
     ReadId {
         chip: ChipEntry,
+        preferred: Option<ProgrammerKind>,
     },
     Read {
         chip: ChipEntry,
         target: BufferSlot,
+        preferred: Option<ProgrammerKind>,
     },
     BlankCheck {
         chip: ChipEntry,
+        preferred: Option<ProgrammerKind>,
     },
     Erase {
         chip: ChipEntry,
+        skip_id_check: bool,
+        preferred: Option<ProgrammerKind>,
     },
     Verify {
         chip: ChipEntry,
         expected: Vec<u8>,
+        preferred: Option<ProgrammerKind>,
     },
     Write {
         chip: ChipEntry,
         data: Vec<u8>,
         erase_first: bool,
+        unprotect_before: bool,
         verify_after: bool,
+        skip_id_check: bool,
+        preferred: Option<ProgrammerKind>,
     },
 }
 
@@ -79,7 +104,7 @@ pub enum WorkerEvent {
     },
     Done {
         label: String,
-        result: Result<String, String>,
+        outcome: DoneOutcome,
     },
 }
 
@@ -87,6 +112,27 @@ pub struct HardwareWorker {
     tx: Sender<WorkerCmd>,
     rx: Receiver<WorkerEvent>,
     cancel: Arc<AtomicBool>,
+}
+
+/// Verify chip ID before destructive operations (Erase / Write) unless skipped.
+fn check_chip_id_before_destructive(
+    p: &mut dyn trinkets_core::Programmer,
+    chip: &ChipEntry,
+    skip_id_check: bool,
+    emit: &impl Fn(WorkerEvent),
+) -> trinkets_core::Result<()> {
+    if skip_id_check || !chip.has_chip_id() {
+        return Ok(());
+    }
+    let id_res = p.read_id(chip)?;
+    emit(WorkerEvent::IdComplete(id_res.clone()));
+    if !id_res.matches {
+        return Err(Error::Device(format!(
+            "chip ID mismatch: got 0x{:06x}, expected 0x{:06x} — check chip seating/orientation (or enable 'Skip ID check' to override)",
+            id_res.id, id_res.expected
+        )));
+    }
+    Ok(())
 }
 
 impl HardwareWorker {
@@ -109,14 +155,12 @@ impl HardwareWorker {
                         let res = detect_programmers().map_err(|e| e.to_string());
                         emit(WorkerEvent::ScanResult(res));
                     }
-                    WorkerCmd::ReadId { chip } => {
+                    WorkerCmd::ReadId { chip, preferred } => {
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Reading chip ID for {}...", chip.name()),
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| p.read_id(&chip))
-                            .map_err(|e| e.to_string());
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| p.read_id(&chip));
                         match res {
                             Ok(id_res) => {
                                 let msg = format!(
@@ -129,32 +173,34 @@ impl HardwareWorker {
                                 emit(WorkerEvent::IdComplete(id_res));
                                 emit(WorkerEvent::Done {
                                     label: "Read ID".into(),
-                                    result: Ok(msg),
+                                    outcome: DoneOutcome::Ok(msg),
                                 });
                             }
                             Err(e) => emit(WorkerEvent::Done {
                                 label: "Read ID".into(),
-                                result: Err(e),
+                                outcome: DoneOutcome::from_result::<()>(Err(e), |_| String::new()),
                             }),
                         }
                     }
-                    WorkerCmd::Read { chip, target } => {
+                    WorkerCmd::Read {
+                        chip,
+                        target,
+                        preferred,
+                    } => {
                         let label = format!("Reading {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("{label} ({} bytes)...", chip.capacity_bytes()),
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| {
-                                p.read(&chip, &cancel_worker, &mut |done, total| {
-                                    emit(WorkerEvent::Progress {
-                                        label: label.clone(),
-                                        done,
-                                        total,
-                                    });
-                                })
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
+                            p.read(&chip, &cancel_worker, &mut |done, total| {
+                                emit(WorkerEvent::Progress {
+                                    label: label.clone(),
+                                    done,
+                                    total,
+                                });
                             })
-                            .map_err(|e| e.to_string());
+                        });
                         match res {
                             Ok(data) => {
                                 let n = data.len();
@@ -165,32 +211,33 @@ impl HardwareWorker {
                                 });
                                 emit(WorkerEvent::Done {
                                     label: "Read".into(),
-                                    result: Ok(format!("Read {n} bytes from {}", chip.name())),
+                                    outcome: DoneOutcome::Ok(format!(
+                                        "Read {n} bytes from {}",
+                                        chip.name()
+                                    )),
                                 });
                             }
                             Err(e) => emit(WorkerEvent::Done {
                                 label: "Read".into(),
-                                result: Err(e),
+                                outcome: DoneOutcome::from_result::<()>(Err(e), |_| String::new()),
                             }),
                         }
                     }
-                    WorkerCmd::BlankCheck { chip } => {
+                    WorkerCmd::BlankCheck { chip, preferred } => {
                         let label = format!("Blank check {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Running blank check on {}...", chip.name()),
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| {
-                                p.blank_check(&chip, &cancel_worker, &mut |done, total| {
-                                    emit(WorkerEvent::Progress {
-                                        label: label.clone(),
-                                        done,
-                                        total,
-                                    });
-                                })
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
+                            p.blank_check(&chip, &cancel_worker, &mut |done, total| {
+                                emit(WorkerEvent::Progress {
+                                    label: label.clone(),
+                                    done,
+                                    total,
+                                });
                             })
-                            .map_err(|e| e.to_string());
+                        });
                         match res {
                             Ok(bc) => {
                                 let msg = if bc.is_blank {
@@ -203,16 +250,20 @@ impl HardwareWorker {
                                 emit(WorkerEvent::BlankComplete(bc));
                                 emit(WorkerEvent::Done {
                                     label: "Blank Check".into(),
-                                    result: Ok(msg),
+                                    outcome: DoneOutcome::Ok(msg),
                                 });
                             }
                             Err(e) => emit(WorkerEvent::Done {
                                 label: "Blank Check".into(),
-                                result: Err(e),
+                                outcome: DoneOutcome::from_result::<()>(Err(e), |_| String::new()),
                             }),
                         }
                     }
-                    WorkerCmd::Erase { chip } => {
+                    WorkerCmd::Erase {
+                        chip,
+                        skip_id_check,
+                        preferred,
+                    } => {
                         emit(WorkerEvent::Log {
                             level: LogLevel::Warn,
                             text: format!("Erasing {}...", chip.name()),
@@ -222,31 +273,36 @@ impl HardwareWorker {
                             done: 0,
                             total: 0,
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| p.erase(&chip, &cancel_worker))
-                            .map_err(|e| e.to_string());
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
+                            check_chip_id_before_destructive(&mut *p, &chip, skip_id_check, &emit)?;
+                            p.erase(&chip, &cancel_worker)
+                        });
                         emit(WorkerEvent::Done {
                             label: "Erase".into(),
-                            result: res.map(|()| format!("Erased {}", chip.name())),
+                            outcome: DoneOutcome::from_result(res, |()| {
+                                format!("Erased {}", chip.name())
+                            }),
                         });
                     }
-                    WorkerCmd::Verify { chip, expected } => {
+                    WorkerCmd::Verify {
+                        chip,
+                        expected,
+                        preferred,
+                    } => {
                         let label = format!("Verifying {}", chip.name());
                         emit(WorkerEvent::Log {
                             level: LogLevel::Info,
                             text: format!("Verifying {} against buffer...", chip.name()),
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| {
-                                p.read(&chip, &cancel_worker, &mut |done, total| {
-                                    emit(WorkerEvent::Progress {
-                                        label: label.clone(),
-                                        done,
-                                        total,
-                                    });
-                                })
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
+                            p.read(&chip, &cancel_worker, &mut |done, total| {
+                                emit(WorkerEvent::Progress {
+                                    label: label.clone(),
+                                    done,
+                                    total,
+                                });
                             })
-                            .map_err(|e| e.to_string());
+                        });
                         match res {
                             Ok(readback) => {
                                 let mut exp = expected;
@@ -264,12 +320,12 @@ impl HardwareWorker {
                                 emit(WorkerEvent::VerifyComplete { summary, readback });
                                 emit(WorkerEvent::Done {
                                     label: "Verify".into(),
-                                    result: Ok(msg),
+                                    outcome: DoneOutcome::Ok(msg),
                                 });
                             }
                             Err(e) => emit(WorkerEvent::Done {
                                 label: "Verify".into(),
-                                result: Err(e),
+                                outcome: DoneOutcome::from_result::<()>(Err(e), |_| String::new()),
                             }),
                         }
                     }
@@ -277,13 +333,16 @@ impl HardwareWorker {
                         chip,
                         data,
                         erase_first,
+                        unprotect_before,
                         verify_after,
+                        skip_id_check,
+                        preferred,
                     } => {
                         let cap = chip.capacity_bytes();
                         if data.len() > cap {
                             emit(WorkerEvent::Done {
                                 label: "Write".into(),
-                                result: Err(format!(
+                                outcome: DoneOutcome::Err(format!(
                                     "Buffer ({} B) exceeds chip capacity ({} B)",
                                     data.len(),
                                     cap
@@ -297,44 +356,54 @@ impl HardwareWorker {
                         emit(WorkerEvent::Log {
                             level: LogLevel::Warn,
                             text: format!(
-                                "Programming {} ({} bytes, erase_first={erase_first}, verify={verify_after})...",
+                                "Programming {} ({} bytes, erase={erase_first}, unprotect={unprotect_before}, verify={verify_after})...",
                                 chip.name(),
                                 cap
                             ),
                         });
-                        let res = auto_connect()
-                            .and_then(|mut p| {
-                                p.write(&chip, &padded, erase_first, &cancel_worker, &mut |done, total| {
+                        let res = connect_for_chip(&chip, preferred).and_then(|mut p| {
+                            check_chip_id_before_destructive(&mut *p, &chip, skip_id_check, &emit)?;
+                            p.write(
+                                &chip,
+                                &padded,
+                                erase_first,
+                                unprotect_before,
+                                &cancel_worker,
+                                &mut |done, total| {
                                     emit(WorkerEvent::Progress {
                                         label: label.clone(),
                                         done,
                                         total,
                                     });
+                                },
+                            )?;
+                            if verify_after {
+                                let vlabel = format!("Verifying {}", chip.name());
+                                let back = p.read(&chip, &cancel_worker, &mut |done, total| {
+                                    emit(WorkerEvent::Progress {
+                                        label: vlabel.clone(),
+                                        done,
+                                        total,
+                                    });
                                 })?;
-                                if verify_after {
-                                    let vlabel = format!("Verifying {}", chip.name());
-                                    let back = p.read(&chip, &cancel_worker, &mut |done, total| {
-                                        emit(WorkerEvent::Progress {
-                                            label: vlabel.clone(),
-                                            done,
-                                            total,
-                                        });
-                                    })?;
-                                    let diff = compute_diff(&padded, &back);
-                                    if !diff.is_identical() {
-                                        return Err(trinkets_core::Error::Device(format!(
-                                            "post-write verify failed: {} differing bytes (first at 0x{:06x})",
-                                            diff.diff_bytes,
-                                            diff.ranges.first().map(|r| r.start).unwrap_or(0)
-                                        )));
-                                    }
+                                let diff = compute_diff(&padded, &back);
+                                if !diff.is_identical() {
+                                    emit(WorkerEvent::VerifyComplete {
+                                        summary: diff.clone(),
+                                        readback: back,
+                                    });
+                                    return Err(Error::Device(format!(
+                                        "post-write verify failed: {} differing bytes (first at 0x{:06x})",
+                                        diff.diff_bytes,
+                                        diff.ranges.first().map(|r| r.start).unwrap_or(0)
+                                    )));
                                 }
-                                Ok(())
-                            })
-                            .map_err(|e| e.to_string());
+                            }
+                            Ok(())
+                        });
                         emit(WorkerEvent::Done {
                             label: "Write".into(),
-                            result: res.map(|()| {
+                            outcome: DoneOutcome::from_result(res, |()| {
                                 if verify_after {
                                     format!("Programmed and verified {} ({cap} bytes)", chip.name())
                                 } else {

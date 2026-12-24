@@ -70,8 +70,10 @@ pub fn apply_dark_theme(ctx: &egui::Context) {
     visuals.widgets.open.bg_fill = BG_WIDGET_HOVER;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
 
-    let mut style = Style::default();
-    style.visuals = visuals;
+    let mut style = Style {
+        visuals,
+        ..Style::default()
+    };
     style.spacing.item_spacing = egui::vec2(6.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.scroll.bar_width = 10.0;

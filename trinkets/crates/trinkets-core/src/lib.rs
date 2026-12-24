@@ -10,6 +10,7 @@ pub mod chip;
 pub mod db;
 pub mod diff;
 pub mod error;
+pub mod hexfile;
 pub mod programmer;
 pub mod xgecu;
 

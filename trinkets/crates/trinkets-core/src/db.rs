@@ -6,6 +6,7 @@
 //! - Serial SPI / I2C / Microwire entries derived from `AsProgrammer` (`chiplist.xml`, MIT).
 //! - Operational notes informed by `NeoProgrammer`.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::OnceLock;
 
@@ -96,10 +97,10 @@ impl XgecuRecord {
         }
     }
 
-    /// Convert to `ChipParams` compatible with `xgecu::t48::T48` without leaking strings.
-    pub fn to_chip_params(&self) -> ChipParams {
+    /// Convert to `ChipParams` compatible with `xgecu::t48::T48`, attaching `name`.
+    pub fn to_chip_params_named(&self, name: impl Into<Cow<'static, str>>) -> ChipParams {
         ChipParams {
-            name: "".into(),
+            name: name.into(),
             chip_type: self.chip_type,
             protocol_id: self.protocol_id,
             variant: self.variant,
@@ -118,6 +119,11 @@ impl XgecuRecord {
             package_details: self.package_details,
             blank_value: self.blank_value,
         }
+    }
+
+    /// Convert to `ChipParams` compatible with `xgecu::t48::T48` with an empty name.
+    pub fn to_chip_params(&self) -> ChipParams {
+        self.to_chip_params_named("")
     }
 }
 
@@ -245,13 +251,18 @@ impl ChipEntry {
         }
     }
 
+    pub fn has_chip_id(&self) -> bool {
+        match self {
+            Self::Xgecu { record, .. } => record.has_chip_id(),
+            Self::Serial { chip, .. } => chip.bus == SerialBus::Spi25 && chip.chip_id != 0,
+        }
+    }
+
     pub fn can_erase(&self) -> bool {
         match self {
             Self::Xgecu { record, .. } => record.can_erase(),
-            Self::Serial { chip, .. } => matches!(
-                chip.bus,
-                SerialBus::Spi25 | SerialBus::Spi45 | SerialBus::Microwire | SerialBus::I2c
-            ),
+            // Keep in sync with Ch341a::erase_chip (SPI 25xx chip erase & I2C 0xFF fill).
+            Self::Serial { chip, .. } => matches!(chip.bus, SerialBus::Spi25 | SerialBus::I2c),
         }
     }
 
